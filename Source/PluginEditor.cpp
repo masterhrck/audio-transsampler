@@ -175,18 +175,21 @@ private:
         const float midY = area.getCentreY();
         const float halfHeight = area.getHeight() * 0.45f;
 
-        const float dx = area.getWidth() / static_cast<float>(bufferPoints.size());
+        const auto& pointsToDraw = smoothedBufferPoints.empty() ? bufferPoints : smoothedBufferPoints;
+        juce::Path waveform;
+        const float dx = area.getWidth() / static_cast<float>(pointsToDraw.size());
         const float startX = area.getX();
 
-        g.setColour(juce::Colour(0xfff4b350).withAlpha(0.9f));
-
-        for (size_t i = 0; i < bufferPoints.size(); ++i)
+        for (size_t i = 0; i < pointsToDraw.size(); ++i)
         {
             const float x = startX + static_cast<float>(i) * dx;
-            const float top = midY - bufferPoints[i].max * halfHeight;
-            const float bottom = midY - bufferPoints[i].min * halfHeight;
-            g.drawLine(x, top, x, bottom, 1.4f);
+            const float top = midY - pointsToDraw[i].max * halfHeight;
+            const float bottom = midY - pointsToDraw[i].min * halfHeight;
+            waveform.addRectangle(x, top, juce::jmax(1.0f, dx * 0.85f), bottom - top);
         }
+
+        g.setColour(juce::Colour(0xfff4b350).withAlpha(0.85f));
+        g.fillPath(waveform);
     }
 
     void drawGlowDivider(juce::Graphics& g, float x, juce::Rectangle<float> area)
@@ -210,12 +213,38 @@ private:
     {
         processor.getVisualizationSnapshot(points, kDisplayPoints);
         processor.getBufferSnapshot(bufferPoints, kBufferPoints);
+        smoothBufferPoints();
         repaint();
+    }
+
+    void smoothBufferPoints()
+    {
+        if (bufferPoints.empty())
+        {
+            smoothedBufferPoints.clear();
+            return;
+        }
+
+        if (smoothedBufferPoints.size() != bufferPoints.size())
+        {
+            smoothedBufferPoints = bufferPoints;
+            return;
+        }
+
+        const float blend = 0.25f;
+        for (size_t i = 0; i < bufferPoints.size(); ++i)
+        {
+            smoothedBufferPoints[i].min = smoothedBufferPoints[i].min * (1.0f - blend)
+                + bufferPoints[i].min * blend;
+            smoothedBufferPoints[i].max = smoothedBufferPoints[i].max * (1.0f - blend)
+                + bufferPoints[i].max * blend;
+        }
     }
 
     TranssamplerAudioProcessor& processor;
     std::vector<TranssamplerAudioProcessor::VisPoint> points;
     std::vector<TranssamplerAudioProcessor::BufferPoint> bufferPoints;
+    std::vector<TranssamplerAudioProcessor::BufferPoint> smoothedBufferPoints;
 };
 
 class InputRateMarker final : public juce::Component,
@@ -261,17 +290,6 @@ public:
 
         g.setColour(juce::Colour(0xffe03a3a));
         g.drawLine(x, track.getY(), x, track.getBottom(), 2.0f);
-
-        auto tag = juce::Rectangle<float>(x + 6.0f, track.getY() - 16.0f, 88.0f, 16.0f);
-        if (tag.getRight() > track.getRight())
-            tag.setX(track.getRight() - tag.getWidth());
-        if (tag.getX() < track.getX())
-            tag.setX(track.getX());
-        g.setColour(juce::Colour(0xaa0d0f14));
-        g.fillRoundedRectangle(tag, 4.0f);
-        g.setColour(juce::Colour(0xffe03a3a));
-        g.setFont(juce::Font(11.0f, juce::Font::bold));
-        g.drawText("Input", tag.toNearestInt(), juce::Justification::centred);
     }
 
 private:
@@ -288,6 +306,32 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     : AudioProcessorEditor(proc)
     , processor(proc)
 {
+    modeLabel.setText("Control Mode", juce::dontSendNotification);
+    modeLabel.setJustificationType(juce::Justification::centredLeft);
+    modeLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    sampleModeButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1a232d));
+    sampleModeButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    sampleModeButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xff0b0f14));
+    sampleModeButton.setClickingTogglesState(true);
+    sampleModeButton.onClick = [this]
+    {
+        if (auto* param = processor.getAPVTS().getParameter("controlMode"))
+            param->setValueNotifyingHost(param->convertTo0to1(0.0f));
+        updateControlMode();
+    };
+
+    pitchModeButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1a232d));
+    pitchModeButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    pitchModeButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xff0b0f14));
+    pitchModeButton.setClickingTogglesState(true);
+    pitchModeButton.onClick = [this]
+    {
+        if (auto* param = processor.getAPVTS().getParameter("controlMode"))
+            param->setValueNotifyingHost(param->convertTo0to1(1.0f));
+        updateControlMode();
+    };
+
     rateLabel.setText("Input Sample Rate", juce::dontSendNotification);
     rateLabel.setJustificationType(juce::Justification::centredLeft);
     rateLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
@@ -306,13 +350,40 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     bufferSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xfff4b350));
     bufferSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xfff0c274));
 
+    settingsButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1a232d));
+    settingsButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    settingsButton.onClick = [this]
+    {
+        showSettings = !showSettings;
+        resized();
+    };
+
+    inputPitchLabel.setText("Input Pitch (Hz)", juce::dontSendNotification);
+    inputPitchLabel.setJustificationType(juce::Justification::centredLeft);
+    inputPitchLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    inputPitchSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    inputPitchSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 80, 18);
+    inputPitchSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0x33000000));
+    inputPitchSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff2dd8ff));
+
+    outputPitchLabel.setText("Output Pitch (Hz)", juce::dontSendNotification);
+    outputPitchLabel.setJustificationType(juce::Justification::centredLeft);
+    outputPitchLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    outputPitchSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    outputPitchSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 80, 18);
+    outputPitchSlider.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0x33000000));
+    outputPitchSlider.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff9cff4f));
+
     inputRateLabel.setJustificationType(juce::Justification::centredLeft);
     inputRateLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff2b6b6));
 
-    snapRateButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
-    snapRateButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffe03a3a));
-    snapRateButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffe03a3a));
-    snapRateButton.onClick = [this]
+    resetRateButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    resetRateButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
+    resetRateButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    resetRateButton.setLookAndFeel(&buttonLookAndFeel);
+    resetRateButton.onClick = [this]
     {
         if (auto* param = processor.getAPVTS().getParameter("targetRate"))
         {
@@ -321,53 +392,203 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         }
     };
 
+    resetOutputPitchButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    resetOutputPitchButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
+    resetOutputPitchButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    resetOutputPitchButton.setLookAndFeel(&buttonLookAndFeel);
+    resetOutputPitchButton.onClick = [this]
+    {
+        if (auto* param = processor.getAPVTS().getParameter("outputPitch"))
+        {
+            param->setValueNotifyingHost(param->convertTo0to1(440.0f));
+        }
+    };
+
     rateAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "targetRate", rateSlider);
     bufferAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "maxBufferSeconds", bufferSlider);
+    inputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor.getAPVTS(), "inputPitch", inputPitchSlider);
+    outputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor.getAPVTS(), "outputPitch", outputPitchSlider);
 
     display = std::make_unique<WaveformDisplay>(processor);
     rateMarker = std::make_unique<InputRateMarker>(processor, rateSlider);
 
+    addAndMakeVisible(modeLabel);
+    addAndMakeVisible(sampleModeButton);
+    addAndMakeVisible(pitchModeButton);
     addAndMakeVisible(rateLabel);
     addAndMakeVisible(rateSlider);
     addAndMakeVisible(inputRateLabel);
-    addAndMakeVisible(snapRateButton);
+    addAndMakeVisible(resetRateButton);
+    addAndMakeVisible(inputPitchLabel);
+    addAndMakeVisible(inputPitchSlider);
+    addAndMakeVisible(outputPitchLabel);
+    addAndMakeVisible(outputPitchSlider);
+    addAndMakeVisible(resetOutputPitchButton);
     addAndMakeVisible(bufferLabel);
     addAndMakeVisible(bufferSlider);
+    addAndMakeVisible(settingsButton);
     addAndMakeVisible(*display);
     addAndMakeVisible(*rateMarker);
 
-    setSize(1100, 380);
+    startTimerHz(10);
+    updateControlMode();
+
+    setSize(1100, 420);
 }
 
-TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor() = default;
+TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor()
+{
+    resetRateButton.setLookAndFeel(nullptr);
+    resetOutputPitchButton.setLookAndFeel(nullptr);
+}
 
 void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colour(0xff0b0f14));
 
-    inputRateLabel.setText("Input: " + juce::String(processor.getCurrentSampleRate(), 0) + " Hz",
-        juce::dontSendNotification);
+    auto drawPanelGlow = [&g](juce::Rectangle<int> bounds, bool active, juce::Colour base, juce::Colour glow)
+    {
+        if (bounds.isEmpty())
+            return;
+
+        auto area = bounds.toFloat();
+        juce::ColourGradient panelFill(base.brighter(0.1f), area.getCentreX(), area.getY(),
+            base.darker(0.25f), area.getCentreX(), area.getBottom(), false);
+        g.setGradientFill(panelFill);
+        g.fillRoundedRectangle(area, 10.0f);
+
+        if (active)
+        {
+            g.setColour(base.brighter(0.35f).withAlpha(0.6f));
+            g.fillRoundedRectangle(area.reduced(2.0f, 2.0f), 9.0f);
+        }
+
+        if (active)
+        {
+            juce::ColourGradient halo(glow.withAlpha(0.45f), area.getCentreX(), area.getY(),
+                glow.withAlpha(0.0f), area.getCentreX(), area.getBottom(), false);
+            g.setGradientFill(halo);
+            g.fillRoundedRectangle(area.expanded(3.0f, 3.0f), 12.0f);
+        }
+
+        g.setColour(juce::Colour(0x33000000));
+        g.drawRoundedRectangle(area, 10.0f, 1.0f);
+    };
+
+    const int mode = static_cast<int>(processor.getAPVTS().getRawParameterValue("controlMode")->load());
+    const bool pitchActive = (mode == 1);
+
+    const juce::Colour panelBase(0x4a233846);
+    drawPanelGlow(samplePanelBounds, !pitchActive, panelBase, juce::Colour(0xff2dd8ff));
+    drawPanelGlow(pitchPanelBounds, pitchActive, panelBase, juce::Colour(0xff2dd8ff));
 }
 
 void TranssamplerAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced(12);
-    auto top = bounds.removeFromTop(70);
-    auto row = top.removeFromTop(34);
+    auto top = bounds.removeFromTop(showSettings ? 210 : 180);
+    auto row = top.removeFromTop(26);
 
-    rateLabel.setBounds(row.removeFromLeft(160));
-    rateSlider.setBounds(row.removeFromLeft(row.getWidth() - 140));
-    auto rateButtons = row;
-    inputRateLabel.setBounds(rateButtons.removeFromTop(16));
-    snapRateButton.setBounds(rateButtons.removeFromTop(18).reduced(0, 2));
+    modeLabel.setBounds(row.removeFromLeft(160));
+    settingsButton.setBounds(row.removeFromLeft(100).reduced(0, 2));
+
+    top.removeFromTop(6);
+    auto panelRow = top.removeFromTop(120);
+    auto leftGroup = panelRow.removeFromLeft(bounds.getWidth() / 2);
+    auto rightGroup = panelRow;
+
+    samplePanelBounds = leftGroup.toNearestInt();
+    pitchPanelBounds = rightGroup.toNearestInt();
+
+    auto sampleHeader = samplePanelBounds;
+    auto pitchHeader = pitchPanelBounds;
+    sampleModeButton.setBounds(sampleHeader.removeFromTop(24));
+    pitchModeButton.setBounds(pitchHeader.removeFromTop(24));
+
+    auto leftInner = leftGroup.reduced(10.0f, 8.0f);
+    auto rightInner = rightGroup.reduced(10.0f, 8.0f);
+    leftInner.removeFromTop(30);
+    rightInner.removeFromTop(30);
+
+    rateLabel.setBounds(leftInner.removeFromTop(18));
+    rateSlider.setBounds(leftInner.removeFromTop(26));
+    auto rateInfoRow = leftInner.removeFromTop(18);
+    inputRateLabel.setBounds(rateInfoRow.removeFromLeft(140));
+    auto rateButtons = leftInner.removeFromTop(34);
+    resetRateButton.setBounds(rateButtons.removeFromLeft(180).reduced(2, 2));
     rateMarker->setBounds(rateSlider.getBounds());
 
-    row = top.removeFromTop(34);
-    bufferLabel.setBounds(row.removeFromLeft(160));
-    bufferSlider.setBounds(row);
+    auto pitchLabelRow = rightInner.removeFromTop(18);
+    inputPitchLabel.setBounds(pitchLabelRow.removeFromLeft(140));
+    outputPitchLabel.setBounds(pitchLabelRow.removeFromLeft(140));
+    auto pitchRow = rightInner.removeFromTop(36);
+    inputPitchSlider.setBounds(pitchRow.removeFromLeft(140));
+    outputPitchSlider.setBounds(pitchRow.removeFromLeft(140));
+    resetOutputPitchButton.setBounds(pitchRow.removeFromLeft(140).reduced(0, 2));
+
+    bufferLabel.setVisible(showSettings);
+    bufferSlider.setVisible(showSettings);
+    if (showSettings)
+    {
+        row = top.removeFromTop(34);
+        bufferLabel.setBounds(row.removeFromLeft(160));
+        bufferSlider.setBounds(row);
+    }
 
     bounds.removeFromTop(8);
     display->setBounds(bounds);
+}
+
+void TranssamplerAudioProcessorEditor::timerCallback()
+{
+    inputRateLabel.setText("Input: " + juce::String(processor.getCurrentSampleRate(), 0) + " Hz",
+        juce::dontSendNotification);
+    updateControlMode();
+}
+
+void TranssamplerAudioProcessorEditor::updateControlMode()
+{
+    const int mode = static_cast<int>(processor.getAPVTS().getRawParameterValue("controlMode")->load());
+    const bool usePitch = (mode == 1);
+
+    const float activeAlpha = 1.0f;
+    const float inactiveAlpha = 0.4f;
+
+    auto setGroup = [](juce::Component& comp, bool enabled, float alpha)
+    {
+        comp.setEnabled(enabled);
+        comp.setAlpha(alpha);
+    };
+
+    setGroup(rateLabel, !usePitch, usePitch ? inactiveAlpha : activeAlpha);
+    setGroup(rateSlider, !usePitch, usePitch ? inactiveAlpha : activeAlpha);
+    setGroup(inputRateLabel, !usePitch, usePitch ? inactiveAlpha : activeAlpha);
+    setGroup(resetRateButton, !usePitch, usePitch ? inactiveAlpha : activeAlpha);
+    if (rateMarker)
+        rateMarker->setAlpha(usePitch ? inactiveAlpha : activeAlpha);
+
+    setGroup(inputPitchLabel, usePitch, usePitch ? activeAlpha : inactiveAlpha);
+    setGroup(inputPitchSlider, usePitch, usePitch ? activeAlpha : inactiveAlpha);
+    setGroup(outputPitchLabel, usePitch, usePitch ? activeAlpha : inactiveAlpha);
+    setGroup(outputPitchSlider, usePitch, usePitch ? activeAlpha : inactiveAlpha);
+    setGroup(resetOutputPitchButton, usePitch, usePitch ? activeAlpha : inactiveAlpha);
+
+    sampleModeButton.setToggleState(!usePitch, juce::dontSendNotification);
+    pitchModeButton.setToggleState(usePitch, juce::dontSendNotification);
+
+    const juce::Colour transparent(0x00000000);
+    sampleModeButton.setColour(juce::TextButton::buttonColourId, transparent);
+    pitchModeButton.setColour(juce::TextButton::buttonColourId, transparent);
+
+    sampleModeButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffffffff));
+    sampleModeButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+
+    pitchModeButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffffffff));
+    pitchModeButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+
+    repaint();
 }

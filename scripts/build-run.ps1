@@ -3,15 +3,8 @@ param(
     [string]$Config = "Release"
 )
 
-$exePath = Join-Path -Path $PSScriptRoot -ChildPath "..\$BuildDir\Transsampler_artefacts\$Config\Standalone\Transsampler.exe"
-$wasRunning = $false
-
-$proc = Get-Process -Name "Transsampler" -ErrorAction SilentlyContinue
-if ($proc)
-{
-    $wasRunning = $true
-    $proc | Stop-Process -Force
-}
+$artifactExe = Join-Path -Path $PSScriptRoot -ChildPath "..\$BuildDir\Transsampler_artefacts\$Config\Standalone\Transsampler.exe"
+$runtimeExe = Join-Path -Path $PSScriptRoot -ChildPath "..\$BuildDir\Transsampler_artefacts\$Config\Standalone\Transsampler.runtime.exe"
 
 cmake --build $BuildDir --config $Config
 if ($LASTEXITCODE -ne 0)
@@ -19,7 +12,32 @@ if ($LASTEXITCODE -ne 0)
     exit $LASTEXITCODE
 }
 
-if ($wasRunning -and (Test-Path $exePath))
+@("Transsampler", "Transsampler.runtime") | ForEach-Object {
+    $proc = Get-Process -Name $_ -ErrorAction SilentlyContinue
+    if ($proc)
+    {
+        $proc | Stop-Process -Force
+        $proc | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+}
+
+if (Test-Path $artifactExe)
 {
-    Start-Process -FilePath $exePath
+    for ($i = 0; $i -lt 10; $i++)
+    {
+        try
+        {
+            Copy-Item -Force $artifactExe $runtimeExe
+            break
+        }
+        catch
+        {
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+if (Test-Path $runtimeExe)
+{
+    Start-Process -FilePath $runtimeExe
 }

@@ -5,7 +5,8 @@
 
 class TranssamplerAudioProcessor;
 
-class TranssamplerAudioProcessorEditor : public juce::AudioProcessorEditor
+class TranssamplerAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                         private juce::Timer
 {
 public:
     explicit TranssamplerAudioProcessorEditor(TranssamplerAudioProcessor&);
@@ -16,6 +17,8 @@ public:
 
 private:
     class WaveformDisplay;
+    void timerCallback() override;
+    void updateControlMode();
 
     TranssamplerAudioProcessor& processor;
 
@@ -23,10 +26,37 @@ private:
     juce::Slider rateSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAttachment;
     juce::Label inputRateLabel;
-    juce::TextButton snapRateButton { "Snap to Input" };
+    juce::TextButton resetRateButton { "Reset Rate" };
+
+    juce::Label modeLabel;
+    juce::TextButton sampleModeButton { "Sample Rate" };
+    juce::TextButton pitchModeButton { "Pitch Ratio" };
+
+    juce::Label inputPitchLabel;
+    juce::Slider inputPitchSlider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> inputPitchAttachment;
+    juce::Label outputPitchLabel;
+    juce::Slider outputPitchSlider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputPitchAttachment;
+    juce::TextButton resetOutputPitchButton { "Reset Output" };
     juce::Label bufferLabel;
     juce::Slider bufferSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bufferAttachment;
+    juce::TextButton settingsButton { "Settings" };
+    bool showSettings = false;
+
+    juce::Rectangle<int> samplePanelBounds;
+    juce::Rectangle<int> pitchPanelBounds;
+
+    struct ButtonLookAndFeel final : juce::LookAndFeel_V4
+    {
+        juce::Font getTextButtonFont(juce::TextButton&, int buttonHeight) override
+        {
+            return juce::Font(juce::jmax(12.0f, buttonHeight * 0.5f), juce::Font::bold);
+        }
+    };
+
+    ButtonLookAndFeel buttonLookAndFeel;
 
     std::unique_ptr<WaveformDisplay> display;
     std::unique_ptr<class InputRateMarker> rateMarker;

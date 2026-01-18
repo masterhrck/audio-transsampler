@@ -9,7 +9,9 @@
 class TranssamplerAudioProcessorEditor;
 
 class TranssamplerAudioProcessor : public juce::AudioProcessor,
-                                   private juce::AsyncUpdater
+                                   private juce::AsyncUpdater,
+                                   private juce::ValueTree::Listener,
+                                   private juce::AudioProcessorValueTreeState::Listener
 {
 public:
     TranssamplerAudioProcessor();
@@ -67,6 +69,12 @@ public:
 
 private:
     void handleAsyncUpdate() override;
+    void valueTreePropertyChanged(juce::ValueTree& treeWhosePropertyHasChanged,
+        const juce::Identifier& property) override;
+    void parameterChanged(const juce::String& parameterID, float newValue) override;
+    void saveStateToFile();
+    void loadStateFromFile();
+    void logMessage(const juce::String& message) const;
 
     struct RingBuffer
     {
@@ -97,15 +105,25 @@ private:
     };
 
     juce::AudioProcessorValueTreeState apvts;
+    juce::File configFile;
     RingBuffer ring;
     VisualHistory history;
+    juce::AudioBuffer<float> inputScratch;
 
     std::atomic<int64_t> snapshotTotalWritten{ 0 };
     std::atomic<double> snapshotReadPos{ 0.0 };
     std::atomic<int> snapshotCapacity{ 0 };
     std::atomic<int> snapshotChannels{ 0 };
     std::atomic<double> snapshotSampleRate{ 44100.0 };
-    std::atomic<bool> pendingRateReset{ false };
+    std::atomic<bool> pendingTargetUpdate{ false };
+    std::atomic<float> pendingTargetRate{ 44100.0f };
+    std::atomic<bool> pendingOutputPitchUpdate{ false };
+    std::atomic<float> pendingOutputPitch{ 440.0f };
+    std::atomic<bool> pendingSave{ false };
+    bool hasHostState = false;
+    bool loadedFromFile = false;
+    bool suppressSave = true;
+    bool hostStateHasValues = false;
 
     double currentSampleRate = 44100.0;
     int maxBufferSeconds = 30;

@@ -8,6 +8,8 @@ namespace
 {
     constexpr float kSilenceThresholdDb = -60.0f;
     constexpr int kMinCapacitySamples = 2;
+    constexpr float kMinTargetRate = 8000.0f;
+    constexpr float kMaxTargetRate = 384000.0f;
 }
 
 TranssamplerAudioProcessor::TranssamplerAudioProcessor()
@@ -16,9 +18,26 @@ TranssamplerAudioProcessor::TranssamplerAudioProcessor()
         .withOutput("Output", juce::AudioChannelSet::stereo(), true))
     , apvts(*this, nullptr, "PARAMS", createParameterLayout())
 {
+    configFile = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("AudioTranssampler")
+        .getChildFile("config.xml");
+    apvts.state.addListener(this);
+    apvts.addParameterListener("targetRate", this);
+    apvts.addParameterListener("maxBufferSeconds", this);
+    apvts.addParameterListener("controlMode", this);
+    apvts.addParameterListener("inputPitch", this);
+    apvts.addParameterListener("outputPitch", this);
 }
 
-TranssamplerAudioProcessor::~TranssamplerAudioProcessor() = default;
+TranssamplerAudioProcessor::~TranssamplerAudioProcessor()
+{
+    apvts.state.removeListener(this);
+    apvts.removeParameterListener("targetRate", this);
+    apvts.removeParameterListener("maxBufferSeconds", this);
+    apvts.removeParameterListener("controlMode", this);
+    apvts.removeParameterListener("inputPitch", this);
+    apvts.removeParameterListener("outputPitch", this);
+}
 
 const juce::String TranssamplerAudioProcessor::getName() const
 {
@@ -73,9 +92,22 @@ void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
     currentSampleRate = sampleRate;
     snapshotSampleRate.store(sampleRate, std::memory_order_release);
 
+    logMessage("prepareToPlay hasHostState=" + juce::String(hasHostState ? "true" : "false")
+        + " hostStateHasValues=" + juce::String(hostStateHasValues ? "true" : "false")
+        + " loadedFromFile=" + juce::String(loadedFromFile ? "true" : "false"));
+
+    if (!loadedFromFile && (!hasHostState || !hostStateHasValues))
+    {
+        logMessage("prepareToPlay: loading config");
+        loadStateFromFile();
+        loadedFromFile = true;
+        suppressSave = false;
+    }
+
     const int capacitySamples = juce::jmax(kMinCapacitySamples,
         static_cast<int>(std::ceil(maxBufferSeconds * sampleRate)) + 2);
     ring.prepare(getTotalNumInputChannels(), capacitySamples);
+    inputScratch.setSize(getTotalNumInputChannels(), 0);
 }
 
 void TranssamplerAudioProcessor::releaseResources()
@@ -114,6 +146,12 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         ring.prepare(numChannels, capacitySamples);
     }
 
+    if (inputScratch.getNumChannels() != numChannels || inputScratch.getNumSamples() < numSamples)
+        inputScratch.setSize(numChannels, numSamples, false, false, true);
+
+    for (int ch = 0; ch < numChannels; ++ch)
+        inputScratch.copyFrom(ch, 0, buffer, ch, 0, numSamples);
+
     const float maxBufferParam = apvts.getRawParameterValue("maxBufferSeconds")->load();
     const int nextMaxSeconds = juce::jlimit(5, 300, static_cast<int>(std::round(maxBufferParam)));
     if (nextMaxSeconds != maxBufferSeconds)
@@ -124,26 +162,23 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         ring.prepare(numChannels, capacitySamples);
     }
 
+    const int controlMode = static_cast<int>(apvts.getRawParameterValue("controlMode")->load());
     const float targetRate = apvts.getRawParameterValue("targetRate")->load();
-    const double available = ring.available();
-    const bool bufferEmpty = available <= 1.0;
-    const bool bufferFull = available >= static_cast<double>(ring.capacity - 2);
+    const float inputPitch = apvts.getRawParameterValue("inputPitch")->load();
+    const float outputPitch = apvts.getRawParameterValue("outputPitch")->load();
 
-    double effectiveRate = targetRate;
-    if (targetRate > currentSampleRate && bufferEmpty)
-    {
-        effectiveRate = currentSampleRate;
-        if (!pendingRateReset.exchange(true))
-            triggerAsyncUpdate();
-    }
-    else if (bufferFull && targetRate != static_cast<float>(currentSampleRate))
-    {
-        effectiveRate = currentSampleRate;
-        if (!pendingRateReset.exchange(true))
-            triggerAsyncUpdate();
-    }
+    double availableBefore = 0.0;
+    bool bufferEmpty = true;
+    bool bufferFull = false;
 
-    const double ratio = juce::jlimit(0.01, 4.0, static_cast<double>(effectiveRate / currentSampleRate));
+    double desiredRate = targetRate;
+    if (controlMode == 1)
+    {
+        const double safeIn = juce::jmax(1.0, static_cast<double>(inputPitch));
+        const double safeOut = juce::jmax(1.0, static_cast<double>(outputPitch));
+        desiredRate = static_cast<double>(currentSampleRate) * (safeOut / safeIn);
+        desiredRate = juce::jlimit(static_cast<double>(kMinTargetRate), static_cast<double>(kMaxTargetRate), desiredRate);
+    }
 
     float peak = 0.0f;
     float inMin = std::numeric_limits<float>::max();
@@ -164,8 +199,52 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const float silenceThreshold = juce::Decibels::decibelsToGain(kSilenceThresholdDb);
     const bool isSilent = peak < silenceThreshold;
 
-    if (!isSilent)
-        ring.push(buffer);
+    availableBefore = ring.available();
+    bufferEmpty = availableBefore <= 1.0;
+    const double maxAvailable = static_cast<double>(juce::jmax(0, ring.capacity - 2));
+    const double ratioCandidate = juce::jlimit(0.01, 4.0, static_cast<double>(desiredRate / currentSampleRate));
+    const double consumed = ratioCandidate * static_cast<double>(numSamples);
+    const double availableAfterRead = availableBefore - consumed;
+    const bool bufferWillUnderflow = availableAfterRead < 1.0;
+    const bool bufferWillOverflow = !isSilent && (availableAfterRead + numSamples) >= maxAvailable;
+    bufferFull = availableBefore >= maxAvailable || bufferWillOverflow;
+
+    double effectiveRate = desiredRate;
+    double ratio = ratioCandidate;
+
+    if (bufferFull || bufferWillUnderflow || (desiredRate > currentSampleRate && bufferEmpty))
+    {
+        effectiveRate = currentSampleRate;
+        ratio = 1.0;
+    }
+
+    if (controlMode == 1)
+    {
+        const float desiredFloat = static_cast<float>(desiredRate);
+        if (std::abs(desiredFloat - targetRate) > 0.5f)
+        {
+            pendingTargetRate.store(desiredFloat, std::memory_order_release);
+            if (!pendingTargetUpdate.exchange(true))
+                triggerAsyncUpdate();
+        }
+    }
+    else if (controlMode == 0)
+    {
+        pendingTargetUpdate.store(false, std::memory_order_release);
+    }
+
+    if (controlMode == 0)
+    {
+        const double ratioValue = desiredRate / currentSampleRate;
+        const float desiredOutput = static_cast<float>(inputPitch * ratioValue);
+        const float clampedOutput = juce::jlimit(20.0f, 2000.0f, desiredOutput);
+        if (std::abs(clampedOutput - outputPitch) > 0.1f)
+        {
+            pendingOutputPitch.store(clampedOutput, std::memory_order_release);
+            if (!pendingOutputPitchUpdate.exchange(true))
+                triggerAsyncUpdate();
+        }
+    }
 
     auto* const* outputs = buffer.getArrayOfWritePointers();
 
@@ -200,6 +279,9 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     }
 
     ring.readPos = juce::jmin(readPos, static_cast<double>(ring.totalWritten));
+
+    if (!isSilent)
+        ring.push(inputScratch);
 
     VisPoint point;
     point.inMin = (inMin == std::numeric_limits<float>::max()) ? 0.0f : inMin;
@@ -238,20 +320,125 @@ void TranssamplerAudioProcessor::getStateInformation(juce::MemoryBlock& destData
 
 void TranssamplerAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
+    hostStateHasValues = false;
     if (auto xmlState = getXmlFromBinary(data, sizeInBytes))
+    {
+        hasHostState = true;
+        forEachXmlChildElement(*xmlState, child)
+        {
+            if (child->hasAttribute("value"))
+            {
+                hostStateHasValues = true;
+                break;
+            }
+        }
+        suppressSave = !hostStateHasValues;
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+    }
+    else
+    {
+        hasHostState = false;
+        hostStateHasValues = false;
+        suppressSave = true;
+    }
+}
+
+void TranssamplerAudioProcessor::valueTreePropertyChanged(juce::ValueTree& treeWhosePropertyHasChanged,
+    const juce::Identifier&)
+{
+    if (treeWhosePropertyHasChanged == apvts.state)
+    {
+        if (suppressSave)
+            return;
+        if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+        {
+            saveStateToFile();
+        }
+        else
+        {
+            pendingSave.store(true, std::memory_order_release);
+            triggerAsyncUpdate();
+        }
+    }
+}
+
+void TranssamplerAudioProcessor::parameterChanged(const juce::String&, float)
+{
+    if (suppressSave)
+        return;
+    logMessage("parameterChanged()");
+    pendingSave.store(true, std::memory_order_release);
+    triggerAsyncUpdate();
+}
+
+void TranssamplerAudioProcessor::saveStateToFile()
+{
+    logMessage("saveStateToFile()");
+    auto state = apvts.copyState();
+    if (auto xml = state.createXml())
+    {
+        const auto folder = configFile.getParentDirectory();
+        if (!folder.exists())
+        {
+            const bool created = folder.createDirectory();
+            logMessage("createDirectory: " + juce::String(created ? "true" : "false"));
+        }
+        const bool wrote = xml->writeTo(configFile);
+        logMessage("writeTo: " + juce::String(wrote ? "true" : "false") + " path=" + configFile.getFullPathName());
+    }
+    else
+    {
+        logMessage("createXml failed");
+    }
+}
+
+void TranssamplerAudioProcessor::loadStateFromFile()
+{
+    logMessage("loadStateFromFile()");
+    if (!configFile.existsAsFile())
+    {
+        logMessage("config missing: " + configFile.getFullPathName());
+        return;
+    }
+
+    if (auto xml = juce::XmlDocument::parse(configFile))
+    {
+        apvts.replaceState(juce::ValueTree::fromXml(*xml));
+    }
+    else
+        logMessage("parse failed: " + configFile.getFullPathName());
 }
 
 void TranssamplerAudioProcessor::handleAsyncUpdate()
 {
-    if (!pendingRateReset.exchange(false))
-        return;
-
-    if (auto* param = apvts.getParameter("targetRate"))
+    if (pendingTargetUpdate.exchange(false))
     {
-        const float value = static_cast<float>(currentSampleRate);
-        param->setValueNotifyingHost(param->convertTo0to1(value));
+        if (auto* param = apvts.getParameter("targetRate"))
+        {
+            const float value = pendingTargetRate.load(std::memory_order_acquire);
+            param->setValueNotifyingHost(param->convertTo0to1(value));
+        }
     }
+
+    if (pendingOutputPitchUpdate.exchange(false))
+    {
+        if (auto* param = apvts.getParameter("outputPitch"))
+        {
+            const float value = pendingOutputPitch.load(std::memory_order_acquire);
+            param->setValueNotifyingHost(param->convertTo0to1(value));
+        }
+    }
+
+    if (pendingSave.exchange(false))
+        saveStateToFile();
+}
+
+void TranssamplerAudioProcessor::logMessage(const juce::String& message) const
+{
+    const auto logFile = configFile.getParentDirectory().getChildFile("transsampler.log");
+    const auto line = juce::Time::getCurrentTime().toString(true, true)
+        + " " + message + "\n";
+    logFile.appendText(line);
 }
 
 void TranssamplerAudioProcessor::getVisualizationSnapshot(std::vector<VisPoint>& dest, int maxPoints) const
@@ -336,6 +523,24 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
         "Max Buffer (s)",
         bufferRange,
         30.0f));
+
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        "controlMode",
+        "Control Mode",
+        juce::StringArray { "Sample Rate", "Pitch Ratio" },
+        0));
+
+    auto pitchRange = juce::NormalisableRange<float>(20.0f, 2000.0f, 0.1f, 0.5f);
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        "inputPitch",
+        "Input Pitch (Hz)",
+        pitchRange,
+        440.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        "outputPitch",
+        "Output Pitch (Hz)",
+        pitchRange,
+        440.0f));
 
     return layout;
 }

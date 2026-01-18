@@ -1,0 +1,385 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+#include <cmath>
+#include <limits>
+
+namespace
+{
+    constexpr float kSilenceThresholdDb = -60.0f;
+    constexpr int kMinCapacitySamples = 2;
+}
+
+TranssamplerAudioProcessor::TranssamplerAudioProcessor()
+    : AudioProcessor(BusesProperties()
+        .withInput("Input", juce::AudioChannelSet::stereo(), true)
+        .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+    , apvts(*this, nullptr, "PARAMS", createParameterLayout())
+{
+}
+
+TranssamplerAudioProcessor::~TranssamplerAudioProcessor() = default;
+
+const juce::String TranssamplerAudioProcessor::getName() const
+{
+    return JucePlugin_Name;
+}
+
+bool TranssamplerAudioProcessor::acceptsMidi() const
+{
+    return false;
+}
+
+bool TranssamplerAudioProcessor::producesMidi() const
+{
+    return false;
+}
+
+bool TranssamplerAudioProcessor::isMidiEffect() const
+{
+    return false;
+}
+
+double TranssamplerAudioProcessor::getTailLengthSeconds() const
+{
+    return 0.0;
+}
+
+int TranssamplerAudioProcessor::getNumPrograms()
+{
+    return 1;
+}
+
+int TranssamplerAudioProcessor::getCurrentProgram()
+{
+    return 0;
+}
+
+void TranssamplerAudioProcessor::setCurrentProgram(int)
+{
+}
+
+const juce::String TranssamplerAudioProcessor::getProgramName(int)
+{
+    return {};
+}
+
+void TranssamplerAudioProcessor::changeProgramName(int, const juce::String&)
+{
+}
+
+void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
+{
+    currentSampleRate = sampleRate;
+    snapshotSampleRate.store(sampleRate, std::memory_order_release);
+
+    const int capacitySamples = juce::jmax(kMinCapacitySamples,
+        static_cast<int>(std::ceil(maxBufferSeconds * sampleRate)) + 2);
+    ring.prepare(getTotalNumInputChannels(), capacitySamples);
+}
+
+void TranssamplerAudioProcessor::releaseResources()
+{
+}
+
+bool TranssamplerAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
+{
+    const auto& mainOut = layouts.getMainOutputChannelSet();
+    const auto& mainIn = layouts.getMainInputChannelSet();
+
+    if (mainOut != mainIn)
+        return false;
+
+    if (mainOut.isDisabled())
+        return false;
+
+    return mainOut == juce::AudioChannelSet::mono()
+        || mainOut == juce::AudioChannelSet::stereo();
+}
+
+void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const int numChannels = buffer.getNumChannels();
+    const int numSamples = buffer.getNumSamples();
+
+    if (numChannels == 0 || numSamples == 0)
+        return;
+
+    if (numChannels != ring.channels)
+    {
+        const int capacitySamples = juce::jmax(kMinCapacitySamples,
+            static_cast<int>(std::ceil(maxBufferSeconds * currentSampleRate)) + 2);
+        ring.prepare(numChannels, capacitySamples);
+    }
+
+    const float targetRate = apvts.getRawParameterValue("targetRate")->load();
+    const double ratio = juce::jlimit(0.01, 1.0, static_cast<double>(targetRate / currentSampleRate));
+
+    float peak = 0.0f;
+    float inMin = std::numeric_limits<float>::max();
+    float inMax = std::numeric_limits<float>::lowest();
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        peak = juce::jmax(peak, buffer.getMagnitude(ch, 0, numSamples));
+
+        const float* readPtr = buffer.getReadPointer(ch);
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            const float value = readPtr[sample];
+            inMin = juce::jmin(inMin, value);
+            inMax = juce::jmax(inMax, value);
+        }
+    }
+
+    const float silenceThreshold = juce::Decibels::decibelsToGain(kSilenceThresholdDb);
+    const bool isSilent = peak < silenceThreshold;
+
+    if (!isSilent)
+        ring.push(buffer);
+
+    auto* const* outputs = buffer.getArrayOfWritePointers();
+
+    double readPos = ring.readPos;
+    double available = ring.available();
+
+    float outMin = std::numeric_limits<float>::max();
+    float outMax = std::numeric_limits<float>::lowest();
+
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        if (available < 1.0)
+        {
+            for (int ch = 0; ch < numChannels; ++ch)
+                outputs[ch][sample] = 0.0f;
+
+            outMin = juce::jmin(outMin, 0.0f);
+            outMax = juce::jmax(outMax, 0.0f);
+            continue;
+        }
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            const float value = ring.readInterpolated(ch, readPos, available);
+            outputs[ch][sample] = value;
+            outMin = juce::jmin(outMin, value);
+            outMax = juce::jmax(outMax, value);
+        }
+
+        readPos += ratio;
+        available -= ratio;
+    }
+
+    ring.readPos = juce::jmin(readPos, static_cast<double>(ring.totalWritten));
+
+    VisPoint point;
+    point.inMin = (inMin == std::numeric_limits<float>::max()) ? 0.0f : inMin;
+    point.inMax = (inMax == std::numeric_limits<float>::lowest()) ? 0.0f : inMax;
+    point.outMin = (outMin == std::numeric_limits<float>::max()) ? 0.0f : outMin;
+    point.outMax = (outMax == std::numeric_limits<float>::lowest()) ? 0.0f : outMax;
+    point.bufferSeconds = static_cast<float>(ring.available() / currentSampleRate);
+    point.blockSeconds = static_cast<float>(numSamples / currentSampleRate);
+    point.silent = isSilent;
+    history.push(point);
+
+    snapshotTotalWritten.store(ring.totalWritten, std::memory_order_release);
+    snapshotReadPos.store(ring.readPos, std::memory_order_release);
+    snapshotCapacity.store(ring.capacity, std::memory_order_release);
+    snapshotChannels.store(ring.channels, std::memory_order_release);
+    snapshotSampleRate.store(currentSampleRate, std::memory_order_release);
+
+}
+
+bool TranssamplerAudioProcessor::hasEditor() const
+{
+    return true;
+}
+
+juce::AudioProcessorEditor* TranssamplerAudioProcessor::createEditor()
+{
+    return new TranssamplerAudioProcessorEditor(*this);
+}
+
+void TranssamplerAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    if (auto xml = state.createXml())
+        copyXmlToBinary(*xml, destData);
+}
+
+void TranssamplerAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
+{
+    if (auto xmlState = getXmlFromBinary(data, sizeInBytes))
+        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+}
+
+void TranssamplerAudioProcessor::getVisualizationSnapshot(std::vector<VisPoint>& dest, int maxPoints) const
+{
+    const int writeCounter = history.getWriteCounter();
+    const int count = juce::jmin(maxPoints, VisualHistory::capacity);
+
+    dest.resize(static_cast<size_t>(count));
+
+    const int startIndex = writeCounter - count;
+    for (int i = 0; i < count; ++i)
+    {
+        const int index = (startIndex + i) & (VisualHistory::capacity - 1);
+        dest[static_cast<size_t>(i)] = history.points[static_cast<size_t>(index)];
+    }
+}
+
+void TranssamplerAudioProcessor::getBufferSnapshot(std::vector<BufferPoint>& dest, int maxPoints) const
+{
+    const int capacity = snapshotCapacity.load(std::memory_order_acquire);
+    const int channels = snapshotChannels.load(std::memory_order_acquire);
+    const int64_t totalWritten = snapshotTotalWritten.load(std::memory_order_acquire);
+    const double readPos = snapshotReadPos.load(std::memory_order_acquire);
+
+    const double available = static_cast<double>(totalWritten) - readPos;
+    if (capacity <= 0 || channels <= 0 || available <= 1.0)
+    {
+        dest.clear();
+        return;
+    }
+
+    const int count = juce::jmin(maxPoints, 256);
+    dest.resize(static_cast<size_t>(count));
+
+    const double samplesPerPoint = juce::jmax(1.0, available / static_cast<double>(count));
+    const int sampleStep = juce::jmax(1, static_cast<int>(samplesPerPoint / 8.0));
+
+    for (int i = 0; i < count; ++i)
+    {
+        const double segmentStart = readPos + samplesPerPoint * static_cast<double>(i);
+        const double segmentEnd = readPos + samplesPerPoint * static_cast<double>(i + 1);
+
+        const int64_t startIndex = static_cast<int64_t>(segmentStart);
+        const int64_t endIndex = static_cast<int64_t>(segmentEnd);
+
+        float minValue = 1.0f;
+        float maxValue = -1.0f;
+
+        for (int64_t idx = startIndex; idx <= endIndex; idx += sampleStep)
+        {
+            float mixed = 0.0f;
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                const int index = static_cast<int>(idx % capacity);
+                const int safeIndex = index < 0 ? index + capacity : index;
+                mixed += ring.data[static_cast<size_t>(ch)][static_cast<size_t>(safeIndex)];
+            }
+            mixed /= static_cast<float>(channels);
+            minValue = juce::jmin(minValue, mixed);
+            maxValue = juce::jmax(maxValue, mixed);
+        }
+
+        dest[static_cast<size_t>(i)].min = minValue;
+        dest[static_cast<size_t>(i)].max = maxValue;
+    }
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::createParameterLayout()
+{
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+
+    auto range = juce::NormalisableRange<float>(8000.0f, 96000.0f, 1.0f, 0.5f);
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        "targetRate",
+        "Input Sample Rate",
+        range,
+        32000.0f));
+
+    return layout;
+}
+
+void TranssamplerAudioProcessor::RingBuffer::prepare(int numChannels, int capacitySamples)
+{
+    channels = numChannels;
+    capacity = juce::jmax(kMinCapacitySamples, capacitySamples);
+    data.resize(channels);
+
+    for (auto& channel : data)
+        channel.assign(static_cast<size_t>(capacity), 0.0f);
+
+    reset();
+}
+
+void TranssamplerAudioProcessor::RingBuffer::reset()
+{
+    totalWritten = 0;
+    readPos = 0.0;
+
+    for (auto& channel : data)
+        std::fill(channel.begin(), channel.end(), 0.0f);
+}
+
+void TranssamplerAudioProcessor::RingBuffer::push(const juce::AudioBuffer<float>& input)
+{
+    const int numChannels = juce::jmin(static_cast<int>(data.size()), input.getNumChannels());
+    const int numSamples = input.getNumSamples();
+
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        const int index = static_cast<int>(totalWritten % capacity);
+
+        for (int ch = 0; ch < numChannels; ++ch)
+            data[static_cast<size_t>(ch)][static_cast<size_t>(index)] = input.getSample(ch, sample);
+
+        ++totalWritten;
+
+        const double available = static_cast<double>(totalWritten) - readPos;
+        const double maxAvailable = static_cast<double>(capacity - 2);
+
+        if (available > maxAvailable)
+            readPos = static_cast<double>(totalWritten) - maxAvailable;
+    }
+}
+
+float TranssamplerAudioProcessor::RingBuffer::readInterpolated(int channel, double readPosition, double available) const
+{
+    if (available < 1.0 || capacity == 0)
+        return 0.0f;
+
+    const int64_t baseIndex = static_cast<int64_t>(readPosition);
+    const double frac = readPosition - static_cast<double>(baseIndex);
+
+    const int indexA = static_cast<int>(baseIndex % capacity);
+    const int indexB = (indexA + 1) % capacity;
+
+    const float sampleA = data[static_cast<size_t>(channel)][static_cast<size_t>(indexA)];
+
+    if (available < 2.0)
+        return sampleA;
+
+    const float sampleB = data[static_cast<size_t>(channel)][static_cast<size_t>(indexB)];
+    return sampleA + (sampleB - sampleA) * static_cast<float>(frac);
+}
+
+void TranssamplerAudioProcessor::RingBuffer::advanceRead(double samples)
+{
+    readPos = juce::jmin(readPos + samples, static_cast<double>(totalWritten));
+}
+
+double TranssamplerAudioProcessor::RingBuffer::available() const
+{
+    return static_cast<double>(totalWritten) - readPos;
+}
+
+void TranssamplerAudioProcessor::VisualHistory::push(const VisPoint& point) noexcept
+{
+    const int index = writeCounter.fetch_add(1, std::memory_order_relaxed) & (capacity - 1);
+    points[static_cast<size_t>(index)] = point;
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+int TranssamplerAudioProcessor::VisualHistory::getWriteCounter() const noexcept
+{
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return writeCounter.load(std::memory_order_relaxed);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new TranssamplerAudioProcessor();
+}

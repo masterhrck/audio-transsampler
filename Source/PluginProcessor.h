@@ -1,0 +1,109 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+
+#include <array>
+#include <atomic>
+#include <vector>
+
+class TranssamplerAudioProcessorEditor;
+
+class TranssamplerAudioProcessor : public juce::AudioProcessor
+{
+public:
+    TranssamplerAudioProcessor();
+    ~TranssamplerAudioProcessor() override;
+
+    void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+
+    bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override;
+
+    const juce::String getName() const override;
+
+    bool acceptsMidi() const override;
+    bool producesMidi() const override;
+    bool isMidiEffect() const override;
+
+    double getTailLengthSeconds() const override;
+
+    int getNumPrograms() override;
+    int getCurrentProgram() override;
+    void setCurrentProgram(int index) override;
+    const juce::String getProgramName(int index) override;
+    void changeProgramName(int index, const juce::String& newName) override;
+
+    void getStateInformation(juce::MemoryBlock& destData) override;
+    void setStateInformation(const void* data, int sizeInBytes) override;
+
+    struct VisPoint
+    {
+        float inMin = 0.0f;
+        float inMax = 0.0f;
+        float outMin = 0.0f;
+        float outMax = 0.0f;
+        float bufferSeconds = 0.0f;
+        float blockSeconds = 0.0f;
+        bool silent = false;
+    };
+
+    struct BufferPoint
+    {
+        float min = 0.0f;
+        float max = 0.0f;
+    };
+
+    void getVisualizationSnapshot(std::vector<VisPoint>& dest, int maxPoints) const;
+    void getBufferSnapshot(std::vector<BufferPoint>& dest, int maxPoints) const;
+    juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
+    int getMaxBufferSeconds() const noexcept { return maxBufferSeconds; }
+
+private:
+    struct RingBuffer
+    {
+        void prepare(int numChannels, int capacitySamples);
+        void reset();
+        void push(const juce::AudioBuffer<float>& input);
+        float readInterpolated(int channel, double readPosition, double available) const;
+        void advanceRead(double samples);
+        double available() const;
+
+        std::vector<std::vector<float>> data;
+        int capacity = 0;
+        int channels = 0;
+        int64_t totalWritten = 0;
+        double readPos = 0.0;
+    };
+
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+    struct VisualHistory
+    {
+        static constexpr int capacity = 1024;
+        std::array<VisPoint, capacity> points{};
+        std::atomic<int> writeCounter{ 0 };
+
+        void push(const VisPoint& point) noexcept;
+        int getWriteCounter() const noexcept;
+    };
+
+    juce::AudioProcessorValueTreeState apvts;
+    RingBuffer ring;
+    VisualHistory history;
+
+    std::atomic<int64_t> snapshotTotalWritten{ 0 };
+    std::atomic<double> snapshotReadPos{ 0.0 };
+    std::atomic<int> snapshotCapacity{ 0 };
+    std::atomic<int> snapshotChannels{ 0 };
+    std::atomic<double> snapshotSampleRate{ 44100.0 };
+
+    double currentSampleRate = 44100.0;
+    int maxBufferSeconds = 10;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TranssamplerAudioProcessor)
+};

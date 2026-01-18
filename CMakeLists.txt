@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(audio_transsampler VERSION 0.1.0)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+include(FetchContent)
+
+FetchContent_Declare(
+    juce
+    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+    GIT_TAG 7.0.12
+)
+
+FetchContent_MakeAvailable(juce)
+
+juce_add_plugin(Transsampler
+    COMPANY_NAME "AudioTranssampler"
+    IS_SYNTH FALSE
+    NEEDS_MIDI_INPUT FALSE
+    NEEDS_MIDI_OUTPUT FALSE
+    IS_MIDI_EFFECT FALSE
+    COPY_PLUGIN_AFTER_BUILD FALSE
+    PLUGIN_MANUFACTURER_CODE Atrn
+    PLUGIN_CODE Tsm1
+    FORMATS VST3 Standalone
+    PRODUCT_NAME "Transsampler"
+)
+
+target_sources(Transsampler PRIVATE
+    Source/PluginProcessor.cpp
+    Source/PluginEditor.cpp
+)
+
+target_include_directories(Transsampler PRIVATE
+    Source
+)
+
+target_compile_definitions(Transsampler PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+)
+
+target_link_libraries(Transsampler PRIVATE
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_gui_extra
+)
+
+juce_generate_juce_header(Transsampler)

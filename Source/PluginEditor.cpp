@@ -31,7 +31,7 @@ public:
         g.fillAll();
 
         const float totalWidth = plot.getWidth();
-        const float sideWidth = totalWidth * 0.32f;
+        const float sideWidth = totalWidth * 0.22f;
         const float maxBufferWidth = juce::jmax(0.0f, totalWidth - sideWidth * 2.0f);
         const float bufferSeconds = points.empty() ? 0.0f : points.back().bufferSeconds;
         const float maxSeconds = static_cast<float>(processor.getMaxBufferSeconds());
@@ -60,6 +60,10 @@ public:
 
         g.setColour(juce::Colour(0x22ffffff));
         g.drawLine(leftPanel.getX(), midY, rightPanel.getRight(), midY, 1.0f);
+
+        drawGlowDivider(g, leftPanel.getRight(), plot);
+        if (midPanel.getWidth() > 2.0f)
+            drawGlowDivider(g, midPanel.getRight(), plot);
 
         drawWaveformWindow(g, leftPanel, false, true);
         drawBufferPanel(g, midPanel);
@@ -183,6 +187,23 @@ private:
             const float bottom = midY - bufferPoints[i].min * halfHeight;
             g.drawLine(x, top, x, bottom, 1.4f);
         }
+    }
+
+    void drawGlowDivider(juce::Graphics& g, float x, juce::Rectangle<float> area)
+    {
+        juce::Colour core(0xff2dd8ff);
+        juce::Colour edge(0x002dd8ff);
+        juce::ColourGradient glow(edge, x - 6.0f, area.getCentreY(), core, x, area.getCentreY(), true);
+        glow.addColour(1.0, edge);
+        g.setGradientFill(glow);
+        g.fillRect(juce::Rectangle<float>(x - 6.0f, area.getY(), 12.0f, area.getHeight()));
+
+        juce::ColourGradient vertical(core.withAlpha(0.0f), x, area.getY(),
+            core.withAlpha(0.0f), x, area.getBottom(), false);
+        vertical.addColour(0.5, core.withAlpha(0.9f));
+        vertical.addColour(1.0, core.withAlpha(0.0f));
+        g.setGradientFill(vertical);
+        g.fillRect(juce::Rectangle<float>(x - 0.75f, area.getY(), 1.5f, area.getHeight()));
     }
 
     void timerCallback() override
@@ -317,7 +338,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     addAndMakeVisible(*display);
     addAndMakeVisible(*rateMarker);
 
-    setSize(640, 360);
+    setSize(1100, 380);
 }
 
 TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor() = default;

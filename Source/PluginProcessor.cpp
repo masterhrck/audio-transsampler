@@ -127,9 +127,16 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const float targetRate = apvts.getRawParameterValue("targetRate")->load();
     const double available = ring.available();
     const bool bufferEmpty = available <= 1.0;
+    const bool bufferFull = available >= static_cast<double>(ring.capacity - 2);
 
     double effectiveRate = targetRate;
     if (targetRate > currentSampleRate && bufferEmpty)
+    {
+        effectiveRate = currentSampleRate;
+        if (!pendingRateReset.exchange(true))
+            triggerAsyncUpdate();
+    }
+    else if (bufferFull && targetRate != static_cast<float>(currentSampleRate))
     {
         effectiveRate = currentSampleRate;
         if (!pendingRateReset.exchange(true))

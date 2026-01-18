@@ -8,7 +8,8 @@
 
 class TranssamplerAudioProcessorEditor;
 
-class TranssamplerAudioProcessor : public juce::AudioProcessor
+class TranssamplerAudioProcessor : public juce::AudioProcessor,
+                                   private juce::AsyncUpdater
 {
 public:
     TranssamplerAudioProcessor();
@@ -62,8 +63,11 @@ public:
     void getBufferSnapshot(std::vector<BufferPoint>& dest, int maxPoints) const;
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     int getMaxBufferSeconds() const noexcept { return maxBufferSeconds; }
+    double getCurrentSampleRate() const noexcept { return snapshotSampleRate.load(std::memory_order_acquire); }
 
 private:
+    void handleAsyncUpdate() override;
+
     struct RingBuffer
     {
         void prepare(int numChannels, int capacitySamples);
@@ -101,9 +105,10 @@ private:
     std::atomic<int> snapshotCapacity{ 0 };
     std::atomic<int> snapshotChannels{ 0 };
     std::atomic<double> snapshotSampleRate{ 44100.0 };
+    std::atomic<bool> pendingRateReset{ false };
 
     double currentSampleRate = 44100.0;
-    int maxBufferSeconds = 10;
+    int maxBufferSeconds = 30;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TranssamplerAudioProcessor)
 };

@@ -114,8 +114,29 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         ring.prepare(numChannels, capacitySamples);
     }
 
+    const float maxBufferParam = apvts.getRawParameterValue("maxBufferSeconds")->load();
+    const int nextMaxSeconds = juce::jlimit(5, 300, static_cast<int>(std::round(maxBufferParam)));
+    if (nextMaxSeconds != maxBufferSeconds)
+    {
+        maxBufferSeconds = nextMaxSeconds;
+        const int capacitySamples = juce::jmax(kMinCapacitySamples,
+            static_cast<int>(std::ceil(maxBufferSeconds * currentSampleRate)) + 2);
+        ring.prepare(numChannels, capacitySamples);
+    }
+
     const float targetRate = apvts.getRawParameterValue("targetRate")->load();
-    const double ratio = juce::jlimit(0.01, 1.0, static_cast<double>(targetRate / currentSampleRate));
+    const double available = ring.available();
+    const bool bufferEmpty = available <= 1.0;
+
+    double effectiveRate = targetRate;
+    if (targetRate > currentSampleRate && bufferEmpty)
+    {
+        effectiveRate = currentSampleRate;
+        if (!pendingRateReset.exchange(true))
+            triggerAsyncUpdate();
+    }
+
+    const double ratio = juce::jlimit(0.01, 4.0, static_cast<double>(effectiveRate / currentSampleRate));
 
     float peak = 0.0f;
     float inMin = std::numeric_limits<float>::max();
@@ -142,14 +163,14 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     auto* const* outputs = buffer.getArrayOfWritePointers();
 
     double readPos = ring.readPos;
-    double available = ring.available();
+    double remaining = ring.available();
 
     float outMin = std::numeric_limits<float>::max();
     float outMax = std::numeric_limits<float>::lowest();
 
     for (int sample = 0; sample < numSamples; ++sample)
     {
-        if (available < 1.0)
+        if (remaining < 1.0)
         {
             for (int ch = 0; ch < numChannels; ++ch)
                 outputs[ch][sample] = 0.0f;
@@ -161,14 +182,14 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
-            const float value = ring.readInterpolated(ch, readPos, available);
+            const float value = ring.readInterpolated(ch, readPos, remaining);
             outputs[ch][sample] = value;
             outMin = juce::jmin(outMin, value);
             outMax = juce::jmax(outMax, value);
         }
 
         readPos += ratio;
-        available -= ratio;
+        remaining -= ratio;
     }
 
     ring.readPos = juce::jmin(readPos, static_cast<double>(ring.totalWritten));
@@ -212,6 +233,18 @@ void TranssamplerAudioProcessor::setStateInformation(const void* data, int sizeI
 {
     if (auto xmlState = getXmlFromBinary(data, sizeInBytes))
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+}
+
+void TranssamplerAudioProcessor::handleAsyncUpdate()
+{
+    if (!pendingRateReset.exchange(false))
+        return;
+
+    if (auto* param = apvts.getParameter("targetRate"))
+    {
+        const float value = static_cast<float>(currentSampleRate);
+        param->setValueNotifyingHost(param->convertTo0to1(value));
+    }
 }
 
 void TranssamplerAudioProcessor::getVisualizationSnapshot(std::vector<VisPoint>& dest, int maxPoints) const
@@ -283,12 +316,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
 {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
-    auto range = juce::NormalisableRange<float>(8000.0f, 96000.0f, 1.0f, 0.5f);
+    auto range = juce::NormalisableRange<float>(8000.0f, 384000.0f, 1.0f, 0.5f);
     layout.add(std::make_unique<juce::AudioParameterFloat>(
         "targetRate",
         "Input Sample Rate",
         range,
         32000.0f));
+
+    auto bufferRange = juce::NormalisableRange<float>(5.0f, 300.0f, 1.0f, 0.5f);
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        "maxBufferSeconds",
+        "Max Buffer (s)",
+        bufferRange,
+        30.0f));
 
     return layout;
 }

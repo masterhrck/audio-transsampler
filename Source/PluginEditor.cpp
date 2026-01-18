@@ -30,17 +30,21 @@ public:
         g.setGradientFill(background);
         g.fillAll();
 
-        const float gap = 10.0f;
-        const float panelWidth = (plot.getWidth() - 2.0f * gap) / 3.0f;
+        const float totalWidth = plot.getWidth();
+        const float sideWidth = totalWidth * 0.32f;
+        const float maxBufferWidth = juce::jmax(0.0f, totalWidth - sideWidth * 2.0f);
+        const float bufferSeconds = points.empty() ? 0.0f : points.back().bufferSeconds;
+        const float maxSeconds = static_cast<float>(processor.getMaxBufferSeconds());
+        const float ratio = juce::jlimit(0.0f, 1.0f, bufferSeconds / juce::jmax(0.1f, maxSeconds));
+        const float bufferWidth = maxBufferWidth * ratio;
+        const float trioWidth = sideWidth * 2.0f + bufferWidth;
+        const float startX = plot.getX() + (totalWidth - trioWidth) * 0.5f;
 
-        auto leftPanel = plot.removeFromLeft(panelWidth);
-        plot.removeFromLeft(gap);
-        auto midPanel = plot.removeFromLeft(panelWidth);
-        plot.removeFromLeft(gap);
-        auto rightPanel = plot;
+        auto leftPanel = juce::Rectangle<float>(startX, plot.getY(), sideWidth, plot.getHeight());
+        auto midPanel = juce::Rectangle<float>(leftPanel.getRight(), plot.getY(), bufferWidth, plot.getHeight());
+        auto rightPanel = juce::Rectangle<float>(midPanel.getRight(), plot.getY(), sideWidth, plot.getHeight());
 
         drawPanelBase(g, leftPanel, juce::Colour(0x22000000));
-        drawPanelBase(g, midPanel, juce::Colour(0x1a000000));
         drawPanelBase(g, rightPanel, juce::Colour(0x22000000));
 
         if (points.empty())
@@ -61,7 +65,6 @@ public:
         drawBufferPanel(g, midPanel);
         drawWaveformWindow(g, rightPanel, true, false);
 
-        const float bufferSeconds = points.back().bufferSeconds;
         g.setColour(juce::Colour(0x88ffffff));
         g.setFont(juce::Font(12.0f));
         g.drawText("Buffer: " + juce::String(bufferSeconds, 2) + " s", midPanel.toNearestInt(),
@@ -160,24 +163,16 @@ private:
 
     void drawBufferPanel(juce::Graphics& g, juce::Rectangle<float> area)
     {
-        if (bufferPoints.empty())
+        if (bufferPoints.empty() || area.getWidth() < 2.0f)
             return;
-
-        const float bufferSeconds = points.back().bufferSeconds;
-        const float maxSeconds = static_cast<float>(processor.getMaxBufferSeconds());
-        const float ratio = juce::jlimit(0.0f, 1.0f, bufferSeconds / juce::jmax(0.1f, maxSeconds));
-
-        auto activeArea = area;
-        activeArea.setWidth(activeArea.getWidth() * ratio);
-
-        g.setColour(juce::Colour(0x22000000));
-        g.fillRoundedRectangle(activeArea, 8.0f);
+        g.setColour(juce::Colour(0x2a000000));
+        g.fillRoundedRectangle(area, 8.0f);
 
         const float midY = area.getCentreY();
         const float halfHeight = area.getHeight() * 0.45f;
 
-        const float dx = activeArea.getWidth() / static_cast<float>(bufferPoints.size());
-        const float startX = activeArea.getX();
+        const float dx = area.getWidth() / static_cast<float>(bufferPoints.size());
+        const float startX = area.getX();
 
         g.setColour(juce::Colour(0xfff4b350).withAlpha(0.9f));
 
@@ -202,6 +197,72 @@ private:
     std::vector<TranssamplerAudioProcessor::BufferPoint> bufferPoints;
 };
 
+class InputRateMarker final : public juce::Component,
+                              private juce::Timer
+{
+public:
+    InputRateMarker(TranssamplerAudioProcessor& proc, juce::Slider& sliderToTrack)
+        : processor(proc)
+        , slider(sliderToTrack)
+    {
+        setInterceptsMouseClicks(false, false);
+        startTimerHz(20);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto range = slider.getRange();
+        const double min = range.getStart();
+        const double max = range.getEnd();
+
+        if (max <= min)
+            return;
+
+        const double inputRate = processor.getCurrentSampleRate();
+        const double clamped = juce::jlimit(min, max, inputRate);
+        const float xRaw = static_cast<float>(slider.getPositionOfValue(clamped));
+
+        auto track = slider.getLocalBounds().toFloat().reduced(2.0f, 2.0f);
+        const float textBoxWidth = static_cast<float>(slider.getTextBoxWidth());
+        const float textBoxHeight = static_cast<float>(slider.getTextBoxHeight());
+        const auto textPos = slider.getTextBoxPosition();
+
+        if (textPos == juce::Slider::TextBoxRight)
+            track = track.withTrimmedRight(textBoxWidth + 4.0f);
+        else if (textPos == juce::Slider::TextBoxLeft)
+            track = track.withTrimmedLeft(textBoxWidth + 4.0f);
+        else if (textPos == juce::Slider::TextBoxAbove)
+            track = track.withTrimmedTop(textBoxHeight + 4.0f);
+        else if (textPos == juce::Slider::TextBoxBelow)
+            track = track.withTrimmedBottom(textBoxHeight + 4.0f);
+
+        const float x = juce::jlimit(track.getX(), track.getRight(), xRaw);
+
+        g.setColour(juce::Colour(0xffe03a3a));
+        g.drawLine(x, track.getY(), x, track.getBottom(), 2.0f);
+
+        auto tag = juce::Rectangle<float>(x + 6.0f, track.getY() - 16.0f, 88.0f, 16.0f);
+        if (tag.getRight() > track.getRight())
+            tag.setX(track.getRight() - tag.getWidth());
+        if (tag.getX() < track.getX())
+            tag.setX(track.getX());
+        g.setColour(juce::Colour(0xaa0d0f14));
+        g.fillRoundedRectangle(tag, 4.0f);
+        g.setColour(juce::Colour(0xffe03a3a));
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+        g.drawText("Input", tag.toNearestInt(), juce::Justification::centred);
+    }
+
+private:
+    void timerCallback() override
+    {
+        repaint();
+    }
+
+    TranssamplerAudioProcessor& processor;
+    juce::Slider& slider;
+};
+
 TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerAudioProcessor& proc)
     : AudioProcessorEditor(proc)
     , processor(proc)
@@ -215,14 +276,46 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     rateSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xff9cff4f));
     rateSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xff2dd8ff));
 
+    bufferLabel.setText("Max Buffer (s)", juce::dontSendNotification);
+    bufferLabel.setJustificationType(juce::Justification::centredLeft);
+    bufferLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    bufferSlider.setSliderStyle(juce::Slider::LinearHorizontal);
+    bufferSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 80, 24);
+    bufferSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xfff4b350));
+    bufferSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xfff0c274));
+
+    inputRateLabel.setJustificationType(juce::Justification::centredLeft);
+    inputRateLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff2b6b6));
+
+    snapRateButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    snapRateButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffe03a3a));
+    snapRateButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffe03a3a));
+    snapRateButton.onClick = [this]
+    {
+        if (auto* param = processor.getAPVTS().getParameter("targetRate"))
+        {
+            const float value = static_cast<float>(processor.getCurrentSampleRate());
+            param->setValueNotifyingHost(param->convertTo0to1(value));
+        }
+    };
+
     rateAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "targetRate", rateSlider);
+    bufferAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor.getAPVTS(), "maxBufferSeconds", bufferSlider);
 
     display = std::make_unique<WaveformDisplay>(processor);
+    rateMarker = std::make_unique<InputRateMarker>(processor, rateSlider);
 
     addAndMakeVisible(rateLabel);
     addAndMakeVisible(rateSlider);
+    addAndMakeVisible(inputRateLabel);
+    addAndMakeVisible(snapRateButton);
+    addAndMakeVisible(bufferLabel);
+    addAndMakeVisible(bufferSlider);
     addAndMakeVisible(*display);
+    addAndMakeVisible(*rateMarker);
 
     setSize(640, 360);
 }
@@ -232,15 +325,27 @@ TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor() = default;
 void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colour(0xff0b0f14));
+
+    inputRateLabel.setText("Input: " + juce::String(processor.getCurrentSampleRate(), 0) + " Hz",
+        juce::dontSendNotification);
 }
 
 void TranssamplerAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced(12);
-    auto top = bounds.removeFromTop(40);
+    auto top = bounds.removeFromTop(70);
+    auto row = top.removeFromTop(34);
 
-    rateLabel.setBounds(top.removeFromLeft(160));
-    rateSlider.setBounds(top);
+    rateLabel.setBounds(row.removeFromLeft(160));
+    rateSlider.setBounds(row.removeFromLeft(row.getWidth() - 140));
+    auto rateButtons = row;
+    inputRateLabel.setBounds(rateButtons.removeFromTop(16));
+    snapRateButton.setBounds(rateButtons.removeFromTop(18).reduced(0, 2));
+    rateMarker->setBounds(rateSlider.getBounds());
+
+    row = top.removeFromTop(34);
+    bufferLabel.setBounds(row.removeFromLeft(160));
+    bufferSlider.setBounds(row);
 
     bounds.removeFromTop(8);
     display->setBounds(bounds);

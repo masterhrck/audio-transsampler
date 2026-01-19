@@ -1,10 +1,12 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 
 #include <array>
 #include <atomic>
 #include <vector>
+#include <algorithm>
 
 class TranssamplerAudioProcessorEditor;
 
@@ -66,6 +68,7 @@ public:
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     int getMaxBufferSeconds() const noexcept { return maxBufferSeconds; }
     double getCurrentSampleRate() const noexcept { return snapshotSampleRate.load(std::memory_order_acquire); }
+    float getDetectedInputPitch() const noexcept { return detectedInputPitch.load(std::memory_order_acquire); }
 
 private:
     void handleAsyncUpdate() override;
@@ -124,6 +127,23 @@ private:
     bool loadedFromFile = false;
     bool suppressSave = true;
     bool hostStateHasValues = false;
+
+    std::atomic<float> detectedInputPitch{ 440.0f };
+    float smoothedInputPitch = 440.0f;
+    struct PitchSample
+    {
+        double timeSeconds = 0.0;
+        float pitch = 0.0f;
+    };
+    std::array<PitchSample, 512> pitchHistory{};
+    int pitchHistoryIndex = 0;
+    double processedSamples = 0.0;
+
+    juce::dsp::FFT pitchFft { 13 };
+    juce::dsp::WindowingFunction<float> pitchWindow { 1 << 13, juce::dsp::WindowingFunction<float>::hann };
+    std::vector<float> pitchFifo;
+    std::vector<float> pitchFftData;
+    int pitchFifoIndex = 0;
 
     double currentSampleRate = 44100.0;
     int maxBufferSeconds = 30;

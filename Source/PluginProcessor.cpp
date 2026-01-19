@@ -91,6 +91,7 @@ void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
 {
     currentSampleRate = sampleRate;
     snapshotSampleRate.store(sampleRate, std::memory_order_release);
+    processedSamples = 0.0;
 
     logMessage("prepareToPlay hasHostState=" + juce::String(hasHostState ? "true" : "false")
         + " hostStateHasValues=" + juce::String(hostStateHasValues ? "true" : "false")
@@ -108,6 +109,14 @@ void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
         static_cast<int>(std::ceil(maxBufferSeconds * sampleRate)) + 2);
     ring.prepare(getTotalNumInputChannels(), capacitySamples);
     inputScratch.setSize(getTotalNumInputChannels(), 0);
+
+    const int fftSize = pitchFft.getSize();
+    pitchFifo.assign(static_cast<size_t>(fftSize), 0.0f);
+    pitchFftData.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    pitchFifoIndex = 0;
+    pitchHistoryIndex = 0;
+    for (auto& entry : pitchHistory)
+        entry = {};
 }
 
 void TranssamplerAudioProcessor::releaseResources()
@@ -199,6 +208,100 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const float silenceThreshold = juce::Decibels::decibelsToGain(kSilenceThresholdDb);
     const bool isSilent = peak < silenceThreshold;
 
+    if (controlMode == 1 && !isSilent)
+    {
+        const int fftSize = pitchFft.getSize();
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            float mono = 0.0f;
+            for (int ch = 0; ch < numChannels; ++ch)
+                mono += inputScratch.getSample(ch, sample);
+            mono /= static_cast<float>(numChannels);
+
+            pitchFifo[static_cast<size_t>(pitchFifoIndex++)] = mono;
+            if (pitchFifoIndex >= fftSize)
+            {
+                std::copy(pitchFifo.begin(), pitchFifo.end(), pitchFftData.begin());
+                std::fill(pitchFftData.begin() + fftSize, pitchFftData.end(), 0.0f);
+
+                pitchWindow.multiplyWithWindowingTable(pitchFftData.data(), fftSize);
+                pitchFft.performRealOnlyForwardTransform(pitchFftData.data());
+
+                int maxBin = 1;
+                float maxMag = 0.0f;
+                const int maxIndex = fftSize / 2 - 1;
+                for (int bin = 1; bin <= maxIndex; ++bin)
+                {
+                    const float real = pitchFftData[bin * 2];
+                    const float imag = pitchFftData[bin * 2 + 1];
+                    const float mag = real * real + imag * imag;
+                    if (mag > maxMag)
+                    {
+                        maxMag = mag;
+                        maxBin = bin;
+                    }
+                }
+
+                double binOffset = 0.0;
+                if (maxBin > 1 && maxBin < maxIndex)
+                {
+                    const float realM1 = pitchFftData[(maxBin - 1) * 2];
+                    const float imagM1 = pitchFftData[(maxBin - 1) * 2 + 1];
+                    const float real0 = pitchFftData[maxBin * 2];
+                    const float imag0 = pitchFftData[maxBin * 2 + 1];
+                    const float realP1 = pitchFftData[(maxBin + 1) * 2];
+                    const float imagP1 = pitchFftData[(maxBin + 1) * 2 + 1];
+
+                    const float magM1 = realM1 * realM1 + imagM1 * imagM1;
+                    const float mag0 = real0 * real0 + imag0 * imag0;
+                    const float magP1 = realP1 * realP1 + imagP1 * imagP1;
+
+                    const float logM1 = std::log(magM1 + 1.0e-12f);
+                    const float log0 = std::log(mag0 + 1.0e-12f);
+                    const float logP1 = std::log(magP1 + 1.0e-12f);
+                    const float denom = (logM1 - 2.0f * log0 + logP1);
+                    if (std::abs(denom) > 1.0e-9f)
+                        binOffset = 0.5 * (logM1 - logP1) / denom;
+                }
+
+                const double freq = (static_cast<double>(maxBin) + binOffset) * currentSampleRate
+                    / static_cast<double>(fftSize);
+
+                if (freq > 20.0 && freq < 2000.0)
+                {
+                    const double semitones = 12.0 * std::log2(freq / 440.0);
+                    const double nearest = std::round(semitones);
+                    const double detectedPitch = freq * std::pow(2.0, -nearest / 12.0);
+
+                    const float clamped = juce::jlimit(20.0f, 2000.0f, static_cast<float>(detectedPitch));
+                    smoothedInputPitch = smoothedInputPitch * 0.8f + clamped * 0.2f;
+
+                    const double nowSeconds = processedSamples / currentSampleRate;
+                    pitchHistory[static_cast<size_t>(pitchHistoryIndex)] = { nowSeconds, smoothedInputPitch };
+                    pitchHistoryIndex = (pitchHistoryIndex + 1) % static_cast<int>(pitchHistory.size());
+
+                    const double windowStart = nowSeconds - 20.0;
+                    std::array<float, 512> temp{};
+                    int count = 0;
+                    for (const auto& entry : pitchHistory)
+                    {
+                        if (entry.timeSeconds >= windowStart && entry.timeSeconds > 0.0)
+                            temp[static_cast<size_t>(count++)] = entry.pitch;
+                    }
+
+                    if (count > 0)
+                    {
+                        std::sort(temp.begin(), temp.begin() + count);
+                        const float median = temp[static_cast<size_t>(count / 2)];
+                        detectedInputPitch.store(median, std::memory_order_release);
+                    }
+                }
+
+                pitchFifoIndex = 0;
+            }
+        }
+    }
+
     availableBefore = ring.available();
     bufferEmpty = availableBefore <= 1.0;
     const double maxAvailable = static_cast<double>(juce::jmax(0, ring.capacity - 2));
@@ -282,6 +385,8 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     if (!isSilent)
         ring.push(inputScratch);
+
+    processedSamples += numSamples;
 
     VisPoint point;
     point.inMin = (inMin == std::numeric_limits<float>::max()) ? 0.0f : inMin;
@@ -428,6 +533,7 @@ void TranssamplerAudioProcessor::handleAsyncUpdate()
             param->setValueNotifyingHost(param->convertTo0to1(value));
         }
     }
+
 
     if (pendingSave.exchange(false))
         saveStateToFile();

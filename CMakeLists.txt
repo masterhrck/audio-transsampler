@@ -28,6 +28,8 @@ juce_add_plugin(Transsampler
     PRODUCT_NAME "Transsampler"
 )
 
+set(ASIO_SDK_PATH "" CACHE PATH "Path to the Steinberg ASIO SDK (root folder)")
+
 target_sources(Transsampler PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
@@ -37,11 +39,20 @@ target_include_directories(Transsampler PRIVATE
     Source
 )
 
+if (ASIO_SDK_PATH)
+    target_include_directories(Transsampler PRIVATE
+        "${ASIO_SDK_PATH}"
+        "${ASIO_SDK_PATH}/common"
+        "${ASIO_SDK_PATH}/host"
+    )
+endif()
+
 target_compile_definitions(Transsampler PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_ASIO=1
 )
 
 target_link_libraries(Transsampler PRIVATE

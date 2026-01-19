@@ -381,6 +381,9 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     detectedPitchLabel.setJustificationType(juce::Justification::centredLeft);
     detectedPitchLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
 
+    detectedOutputPitchLabel.setJustificationType(juce::Justification::centredLeft);
+    detectedOutputPitchLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
     applyDetectedButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
     applyDetectedButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
     applyDetectedButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
@@ -448,6 +451,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     addAndMakeVisible(resetOutputPitchButton);
     addAndMakeVisible(detectedPitchLabel);
     addAndMakeVisible(applyDetectedButton);
+    addAndMakeVisible(detectedOutputPitchLabel);
     addAndMakeVisible(bufferLabel);
     addAndMakeVisible(bufferSlider);
     addAndMakeVisible(settingsButton);
@@ -574,9 +578,12 @@ void TranssamplerAudioProcessorEditor::resized()
     outputPitchSlider.setBounds(pitchRow.removeFromLeft(140));
     resetOutputPitchButton.setBounds(pitchRow.removeFromLeft(140).reduced(0, 2));
 
-    auto detectRow = rightInner.removeFromTop(22);
+    auto detectRow = rightInner.removeFromTop(18);
     detectedPitchLabel.setBounds(detectRow.removeFromLeft(160));
-    applyDetectedButton.setBounds(detectRow.removeFromLeft(140).reduced(0, 2));
+    detectedOutputPitchLabel.setBounds(detectRow.removeFromLeft(160));
+
+    auto applyRow = rightInner.removeFromTop(22);
+    applyDetectedButton.setBounds(applyRow.removeFromLeft(140).reduced(0, 2));
 
     bufferLabel.setVisible(showSettings);
     bufferSlider.setVisible(showSettings);
@@ -599,6 +606,8 @@ void TranssamplerAudioProcessorEditor::timerCallback()
     inputRateLabel.setText("Input: " + juce::String(processor.getCurrentSampleRate(), 0) + " Hz",
         juce::dontSendNotification);
     detectedPitchLabel.setText("Detected: " + juce::String(processor.getDetectedInputPitch(), 1) + " Hz",
+        juce::dontSendNotification);
+    detectedOutputPitchLabel.setText("Out: " + juce::String(processor.getDetectedOutputPitch(), 1) + " Hz",
         juce::dontSendNotification);
     updateControlMode();
 }
@@ -631,6 +640,7 @@ void TranssamplerAudioProcessorEditor::updateControlMode()
     setGroup(resetOutputPitchButton, usePitch, usePitch ? activeAlpha : inactiveAlpha);
     setGroup(detectedPitchLabel, usePitch, usePitch ? activeAlpha : inactiveAlpha);
     setGroup(applyDetectedButton, usePitch, usePitch ? activeAlpha : inactiveAlpha);
+    setGroup(detectedOutputPitchLabel, usePitch, usePitch ? activeAlpha : inactiveAlpha);
 
     sampleModeButton.setToggleState(!usePitch, juce::dontSendNotification);
     pitchModeButton.setToggleState(usePitch, juce::dontSendNotification);

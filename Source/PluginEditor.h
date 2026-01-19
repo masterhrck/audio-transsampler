@@ -41,6 +41,7 @@ private:
     juce::TextButton resetOutputPitchButton { "Reset Output" };
     juce::Label detectedPitchLabel;
     juce::TextButton applyDetectedButton { "Use Detected" };
+    juce::Label detectedOutputPitchLabel;
     juce::Label bufferLabel;
     juce::Slider bufferSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bufferAttachment;

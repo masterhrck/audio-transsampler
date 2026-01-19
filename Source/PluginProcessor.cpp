@@ -117,6 +117,12 @@ void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
     pitchHistoryIndex = 0;
     for (auto& entry : pitchHistory)
         entry = {};
+    outputPitchFifo.assign(static_cast<size_t>(fftSize), 0.0f);
+    outputPitchFftData.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    outputPitchFifoIndex = 0;
+    outputPitchHistoryIndex = 0;
+    for (auto& entry : outputPitchHistory)
+        entry = {};
 }
 
 void TranssamplerAudioProcessor::releaseResources()
@@ -385,6 +391,101 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     if (!isSilent)
         ring.push(inputScratch);
+
+    if (controlMode == 1)
+    {
+        const int fftSize = pitchFft.getSize();
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            float mono = 0.0f;
+            for (int ch = 0; ch < numChannels; ++ch)
+                mono += buffer.getSample(ch, sample);
+            mono /= static_cast<float>(numChannels);
+
+            outputPitchFifo[static_cast<size_t>(outputPitchFifoIndex++)] = mono;
+            if (outputPitchFifoIndex >= fftSize)
+            {
+                std::copy(outputPitchFifo.begin(), outputPitchFifo.end(), outputPitchFftData.begin());
+                std::fill(outputPitchFftData.begin() + fftSize, outputPitchFftData.end(), 0.0f);
+
+                pitchWindow.multiplyWithWindowingTable(outputPitchFftData.data(), fftSize);
+                pitchFft.performRealOnlyForwardTransform(outputPitchFftData.data());
+
+                int maxBin = 1;
+                float maxMag = 0.0f;
+                const int maxIndex = fftSize / 2 - 1;
+                for (int bin = 1; bin <= maxIndex; ++bin)
+                {
+                    const float real = outputPitchFftData[bin * 2];
+                    const float imag = outputPitchFftData[bin * 2 + 1];
+                    const float mag = real * real + imag * imag;
+                    if (mag > maxMag)
+                    {
+                        maxMag = mag;
+                        maxBin = bin;
+                    }
+                }
+
+                double binOffset = 0.0;
+                if (maxBin > 1 && maxBin < maxIndex)
+                {
+                    const float realM1 = outputPitchFftData[(maxBin - 1) * 2];
+                    const float imagM1 = outputPitchFftData[(maxBin - 1) * 2 + 1];
+                    const float real0 = outputPitchFftData[maxBin * 2];
+                    const float imag0 = outputPitchFftData[maxBin * 2 + 1];
+                    const float realP1 = outputPitchFftData[(maxBin + 1) * 2];
+                    const float imagP1 = outputPitchFftData[(maxBin + 1) * 2 + 1];
+
+                    const float magM1 = realM1 * realM1 + imagM1 * imagM1;
+                    const float mag0 = real0 * real0 + imag0 * imag0;
+                    const float magP1 = realP1 * realP1 + imagP1 * imagP1;
+
+                    const float logM1 = std::log(magM1 + 1.0e-12f);
+                    const float log0 = std::log(mag0 + 1.0e-12f);
+                    const float logP1 = std::log(magP1 + 1.0e-12f);
+                    const float denom = (logM1 - 2.0f * log0 + logP1);
+                    if (std::abs(denom) > 1.0e-9f)
+                        binOffset = 0.5 * (logM1 - logP1) / denom;
+                }
+
+                const double freq = (static_cast<double>(maxBin) + binOffset) * currentSampleRate
+                    / static_cast<double>(fftSize);
+
+                if (freq > 20.0 && freq < 2000.0)
+                {
+                    const double basePitch = juce::jmax(1.0, static_cast<double>(outputPitch));
+                    const double semitones = 12.0 * std::log2(freq / basePitch);
+                    const double nearest = std::round(semitones);
+                    const double detectedPitch = freq * std::pow(2.0, -nearest / 12.0);
+
+                    const float clamped = juce::jlimit(20.0f, 2000.0f, static_cast<float>(detectedPitch));
+                    smoothedOutputPitch = smoothedOutputPitch * 0.8f + clamped * 0.2f;
+
+                    const double nowSeconds = processedSamples / currentSampleRate;
+                    outputPitchHistory[static_cast<size_t>(outputPitchHistoryIndex)] = { nowSeconds, smoothedOutputPitch };
+                    outputPitchHistoryIndex = (outputPitchHistoryIndex + 1) % static_cast<int>(outputPitchHistory.size());
+
+                    const double windowStart = nowSeconds - 20.0;
+                    std::array<float, 512> temp{};
+                    int count = 0;
+                    for (const auto& entry : outputPitchHistory)
+                    {
+                        if (entry.timeSeconds >= windowStart && entry.timeSeconds > 0.0)
+                            temp[static_cast<size_t>(count++)] = entry.pitch;
+                    }
+
+                    if (count > 0)
+                    {
+                        std::sort(temp.begin(), temp.begin() + count);
+                        const float median = temp[static_cast<size_t>(count / 2)];
+                        detectedOutputPitch.store(median, std::memory_order_release);
+                    }
+                }
+
+                outputPitchFifoIndex = 0;
+            }
+        }
+    }
 
     processedSamples += numSamples;
 

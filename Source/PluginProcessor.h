@@ -69,6 +69,7 @@ public:
     int getMaxBufferSeconds() const noexcept { return maxBufferSeconds; }
     double getCurrentSampleRate() const noexcept { return snapshotSampleRate.load(std::memory_order_acquire); }
     float getDetectedInputPitch() const noexcept { return detectedInputPitch.load(std::memory_order_acquire); }
+    float getDetectedOutputPitch() const noexcept { return detectedOutputPitch.load(std::memory_order_acquire); }
 
 private:
     void handleAsyncUpdate() override;
@@ -129,7 +130,9 @@ private:
     bool hostStateHasValues = false;
 
     std::atomic<float> detectedInputPitch{ 440.0f };
+    std::atomic<float> detectedOutputPitch{ 440.0f };
     float smoothedInputPitch = 440.0f;
+    float smoothedOutputPitch = 440.0f;
     struct PitchSample
     {
         double timeSeconds = 0.0;
@@ -137,6 +140,8 @@ private:
     };
     std::array<PitchSample, 512> pitchHistory{};
     int pitchHistoryIndex = 0;
+    std::array<PitchSample, 512> outputPitchHistory{};
+    int outputPitchHistoryIndex = 0;
     double processedSamples = 0.0;
 
     juce::dsp::FFT pitchFft { 13 };
@@ -144,6 +149,9 @@ private:
     std::vector<float> pitchFifo;
     std::vector<float> pitchFftData;
     int pitchFifoIndex = 0;
+    std::vector<float> outputPitchFifo;
+    std::vector<float> outputPitchFftData;
+    int outputPitchFifoIndex = 0;
 
     double currentSampleRate = 44100.0;
     int maxBufferSeconds = 30;

@@ -47,6 +47,7 @@ private:
 
     juce::Rectangle<int> samplePanelBounds;
     juce::Rectangle<int> pitchPanelBounds;
+    juce::Rectangle<int> bufferProgressBounds;
 
     struct ButtonLookAndFeel final : juce::LookAndFeel_V4
     {

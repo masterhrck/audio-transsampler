@@ -245,6 +245,8 @@ private:
     std::vector<TranssamplerAudioProcessor::VisPoint> points;
     std::vector<TranssamplerAudioProcessor::BufferPoint> bufferPoints;
     std::vector<TranssamplerAudioProcessor::BufferPoint> smoothedBufferPoints;
+
+    friend class TranssamplerAudioProcessorEditor;
 };
 
 class InputRateMarker final : public juce::Component,
@@ -485,6 +487,29 @@ void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
     const juce::Colour panelBase(0x4a233846);
     drawPanelGlow(samplePanelBounds, !pitchActive, panelBase, juce::Colour(0xff2dd8ff));
     drawPanelGlow(pitchPanelBounds, pitchActive, panelBase, juce::Colour(0xff2dd8ff));
+
+    if (!bufferProgressBounds.isEmpty() && display)
+    {
+        const auto bufferSeconds = display->points.empty() ? 0.0f : display->points.back().bufferSeconds;
+        const float maxSeconds = static_cast<float>(processor.getMaxBufferSeconds());
+        const float ratio = juce::jlimit(0.0f, 1.0f, bufferSeconds / juce::jmax(0.1f, maxSeconds));
+
+        auto bar = bufferProgressBounds.toFloat();
+        g.setColour(juce::Colour(0x1a000000));
+        g.fillRoundedRectangle(bar, 6.0f);
+
+        auto fill = bar;
+        fill.setWidth(bar.getWidth() * ratio);
+        juce::ColourGradient fillGrad(juce::Colour(0xff2dd8ff), fill.getX(), fill.getY(),
+            juce::Colour(0xfff4b350), fill.getRight(), fill.getY(), false);
+        g.setGradientFill(fillGrad);
+        g.fillRoundedRectangle(fill, 6.0f);
+
+        g.setColour(juce::Colour(0x66ffffff));
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+        g.drawText("Buffer " + juce::String(bufferSeconds, 2) + "s", bufferProgressBounds,
+            juce::Justification::centred);
+    }
 }
 
 void TranssamplerAudioProcessorEditor::resized()
@@ -540,6 +565,9 @@ void TranssamplerAudioProcessorEditor::resized()
     }
 
     bounds.removeFromTop(8);
+    auto progressArea = bounds.removeFromTop(18);
+    bufferProgressBounds = progressArea.reduced(8, 6);
+    bounds.removeFromTop(6);
     display->setBounds(bounds);
 }
 

@@ -99,4 +99,4 @@ Log output (if enabled in code) appears at:
 
 ## License
 
-Specify your license here.
+This project is licensed under the **GNU GPLv3**. See `LICENSE` for details.

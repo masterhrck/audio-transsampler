@@ -352,6 +352,16 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     bufferSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xfff4b350));
     bufferSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xfff0c274));
 
+    mediaPauseToggle.setButtonText("Pause on new track (GSMTC)");
+    mediaPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
+    mediaPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
+    mediaPauseToggle.setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0x882dd8ff));
+
+    bufferPauseToggle.setButtonText("Pause when buffer full");
+    bufferPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
+    bufferPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
+    bufferPauseToggle.setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0x882dd8ff));
+
     settingsButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1a232d));
     settingsButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
     settingsButton.onClick = [this]
@@ -433,6 +443,10 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         processor.getAPVTS(), "inputPitch", inputPitchSlider);
     outputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "outputPitch", outputPitchSlider);
+    mediaPauseAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor.getAPVTS(), "mediaPauseEnabled", mediaPauseToggle);
+    bufferPauseAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor.getAPVTS(), "bufferPauseEnabled", bufferPauseToggle);
 
     display = std::make_unique<WaveformDisplay>(processor);
     rateMarker = std::make_unique<InputRateMarker>(processor, rateSlider);
@@ -454,6 +468,8 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     addAndMakeVisible(detectedOutputPitchLabel);
     addAndMakeVisible(bufferLabel);
     addAndMakeVisible(bufferSlider);
+    addAndMakeVisible(mediaPauseToggle);
+    addAndMakeVisible(bufferPauseToggle);
     addAndMakeVisible(settingsButton);
     addAndMakeVisible(*display);
     addAndMakeVisible(*rateMarker);
@@ -538,7 +554,7 @@ void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
 void TranssamplerAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced(12);
-    auto top = bounds.removeFromTop(showSettings ? 210 : 180);
+    auto top = bounds.removeFromTop(showSettings ? 240 : 180);
     auto row = top.removeFromTop(26);
 
     modeLabel.setBounds(row.removeFromLeft(160));
@@ -587,11 +603,17 @@ void TranssamplerAudioProcessorEditor::resized()
 
     bufferLabel.setVisible(showSettings);
     bufferSlider.setVisible(showSettings);
+    mediaPauseToggle.setVisible(showSettings);
+    bufferPauseToggle.setVisible(showSettings);
     if (showSettings)
     {
         row = top.removeFromTop(34);
         bufferLabel.setBounds(row.removeFromLeft(160));
         bufferSlider.setBounds(row);
+        row = top.removeFromTop(26);
+        mediaPauseToggle.setBounds(row.removeFromLeft(260));
+        row = top.removeFromTop(26);
+        bufferPauseToggle.setBounds(row.removeFromLeft(220));
     }
 
     bounds.removeFromTop(8);

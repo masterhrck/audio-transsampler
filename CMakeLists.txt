@@ -62,4 +62,8 @@ target_link_libraries(Transsampler PRIVATE
     juce::juce_gui_extra
 )
 
+if (WIN32)
+    target_link_libraries(Transsampler PRIVATE windowsapp)
+endif()
+
 juce_generate_juce_header(Transsampler)

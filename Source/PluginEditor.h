@@ -45,6 +45,10 @@ private:
     juce::Label bufferLabel;
     juce::Slider bufferSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bufferAttachment;
+    juce::ToggleButton mediaPauseToggle;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> mediaPauseAttachment;
+    juce::ToggleButton bufferPauseToggle;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bufferPauseAttachment;
     juce::TextButton settingsButton { "Settings" };
     bool showSettings = false;
 

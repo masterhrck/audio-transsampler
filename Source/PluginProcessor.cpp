@@ -3,6 +3,15 @@
 
 #include <cmath>
 #include <limits>
+#include <functional>
+#include <thread>
+#include <chrono>
+
+#if JUCE_WINDOWS
+ #include <winrt/Windows.Media.Control.h>
+ #include <winrt/Windows.Foundation.h>
+ #include <winrt/base.h>
+#endif
 
 namespace
 {
@@ -11,6 +20,134 @@ namespace
     constexpr float kMinTargetRate = 8000.0f;
     constexpr float kMaxTargetRate = 384000.0f;
 }
+
+#if JUCE_WINDOWS
+class TranssamplerAudioProcessor::MediaSessionWatcher
+{
+public:
+    using TrackCallback = std::function<void()>;
+
+    explicit MediaSessionWatcher(TrackCallback callback)
+        : onTrackChanged(std::move(callback))
+    {
+        running.store(true, std::memory_order_release);
+        worker = std::thread([this] { run(); });
+    }
+
+    ~MediaSessionWatcher()
+    {
+        stop();
+    }
+
+    void setEnabled(bool enabled)
+    {
+        enabledFlag.store(enabled, std::memory_order_release);
+    }
+
+    void requestPause()
+    {
+        pendingPause.store(true, std::memory_order_release);
+    }
+
+    void requestPlay()
+    {
+        pendingPlay.store(true, std::memory_order_release);
+    }
+
+    void stop()
+    {
+        running.store(false, std::memory_order_release);
+        if (worker.joinable())
+            worker.join();
+    }
+
+private:
+    void run()
+    {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+
+        winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager manager{ nullptr };
+        try
+        {
+            manager = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+        }
+        catch (...)
+        {
+            return;
+        }
+
+        std::wstring lastId;
+        bool hasId = false;
+
+        while (running.load(std::memory_order_acquire))
+        {
+            if (!enabledFlag.load(std::memory_order_acquire))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+
+            try
+            {
+                auto session = manager.GetCurrentSession();
+                if (session)
+                {
+                    if (pendingPause.exchange(false, std::memory_order_acq_rel))
+                        session.TryPauseAsync();
+                    if (pendingPlay.exchange(false, std::memory_order_acq_rel))
+                        session.TryPlayAsync();
+
+                    auto props = session.TryGetMediaPropertiesAsync().get();
+                    const std::wstring title = props.Title().c_str();
+                    const std::wstring artist = props.Artist().c_str();
+                    const std::wstring album = props.AlbumTitle().c_str();
+
+                    std::wstring id = title;
+                    id.append(L"|").append(artist).append(L"|").append(album);
+
+                    if (!id.empty())
+                    {
+                        if (!hasId)
+                        {
+                            hasId = true;
+                            lastId = id;
+                        }
+                        else if (id != lastId)
+                        {
+                            lastId = id;
+                            if (onTrackChanged)
+                                onTrackChanged();
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+
+    std::atomic<bool> running{ false };
+    std::atomic<bool> enabledFlag{ false };
+    std::atomic<bool> pendingPause{ false };
+    std::atomic<bool> pendingPlay{ false };
+    std::thread worker;
+    TrackCallback onTrackChanged;
+};
+#else
+class TranssamplerAudioProcessor::MediaSessionWatcher
+{
+public:
+    using TrackCallback = std::function<void()>;
+    explicit MediaSessionWatcher(TrackCallback) {}
+    void setEnabled(bool) {}
+    void requestPause() {}
+    void requestPlay() {}
+    void stop() {}
+};
+#endif
 
 TranssamplerAudioProcessor::TranssamplerAudioProcessor()
     : AudioProcessor(BusesProperties()
@@ -27,6 +164,20 @@ TranssamplerAudioProcessor::TranssamplerAudioProcessor()
     apvts.addParameterListener("controlMode", this);
     apvts.addParameterListener("inputPitch", this);
     apvts.addParameterListener("outputPitch", this);
+    apvts.addParameterListener("mediaPauseEnabled", this);
+    apvts.addParameterListener("bufferPauseEnabled", this);
+
+#if JUCE_WINDOWS
+    mediaWatcher = std::make_unique<MediaSessionWatcher>([this]
+    {
+        mediaNewSong.store(true, std::memory_order_release);
+    });
+#endif
+
+    if (auto* param = apvts.getRawParameterValue("mediaPauseEnabled"))
+        setMediaPauseEnabled(param->load() > 0.5f);
+    if (auto* param = apvts.getRawParameterValue("bufferPauseEnabled"))
+        setBufferPauseEnabled(param->load() > 0.5f);
 }
 
 TranssamplerAudioProcessor::~TranssamplerAudioProcessor()
@@ -37,6 +188,14 @@ TranssamplerAudioProcessor::~TranssamplerAudioProcessor()
     apvts.removeParameterListener("controlMode", this);
     apvts.removeParameterListener("inputPitch", this);
     apvts.removeParameterListener("outputPitch", this);
+    apvts.removeParameterListener("mediaPauseEnabled", this);
+    apvts.removeParameterListener("bufferPauseEnabled", this);
+
+#if JUCE_WINDOWS
+    if (mediaWatcher)
+        mediaWatcher->stop();
+    mediaWatcher.reset();
+#endif
 }
 
 const juce::String TranssamplerAudioProcessor::getName() const
@@ -214,6 +373,51 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const float silenceThreshold = juce::Decibels::decibelsToGain(kSilenceThresholdDb);
     const bool isSilent = peak < silenceThreshold;
 
+    const double nowSeconds = processedSamples / juce::jmax(1.0, currentSampleRate);
+    const double bufferSeconds = ring.available() / juce::jmax(1.0, currentSampleRate);
+
+    const bool mediaPause = mediaPauseEnabled.load(std::memory_order_acquire);
+    const bool bufferPause = bufferPauseEnabled.load(std::memory_order_acquire);
+    if (mediaPause && mediaNewSong.exchange(false, std::memory_order_acq_rel))
+    {
+        if (bufferSeconds > 1.0)
+        {
+            drainingForNewSong = true;
+            mediaResumePending = false;
+            mediaResumeUntilSeconds = 0.0;
+            requestMediaPause();
+        }
+        else
+        {
+            drainingForNewSong = false;
+            mediaResumePending = true;
+            mediaResumeUntilSeconds = nowSeconds + 2.0;
+            requestMediaPlay();
+        }
+    }
+    if (!mediaPause)
+    {
+        drainingForNewSong = false;
+        mediaResumePending = false;
+    }
+
+    if (drainingForNewSong && bufferSeconds <= 1.0)
+    {
+        drainingForNewSong = false;
+        mediaResumePending = true;
+        mediaResumeUntilSeconds = nowSeconds + 2.0;
+        requestMediaPlay();
+    }
+
+    if (mediaResumePending)
+    {
+        requestMediaPlay();
+        if (nowSeconds > mediaResumeUntilSeconds)
+            mediaResumePending = false;
+    }
+
+    const bool shouldPushInput = !isSilent;
+
     if (controlMode == 1 && !isSilent)
     {
         const int fftSize = pitchFft.getSize();
@@ -315,8 +519,30 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const double consumed = ratioCandidate * static_cast<double>(numSamples);
     const double availableAfterRead = availableBefore - consumed;
     const bool bufferWillUnderflow = availableAfterRead < 1.0;
-    const bool bufferWillOverflow = !isSilent && (availableAfterRead + numSamples) >= maxAvailable;
+    const bool bufferWillOverflow = shouldPushInput && (availableAfterRead + numSamples) >= maxAvailable;
     bufferFull = availableBefore >= maxAvailable || bufferWillOverflow;
+
+    const double pauseThresholdSeconds = juce::jmax(0.0, static_cast<double>(maxBufferSeconds) - 1.0);
+    const bool bufferNearFull = bufferSeconds >= pauseThresholdSeconds || bufferFull;
+
+    if (!bufferPause)
+    {
+        bufferPauseActive = false;
+    }
+    else if (bufferNearFull && !bufferPauseActive)
+    {
+        bufferPauseActive = true;
+        mediaResumePending = false;
+        mediaResumeUntilSeconds = 0.0;
+        requestMediaPause();
+    }
+    else if (bufferPauseActive && bufferSeconds <= 1.0)
+    {
+        bufferPauseActive = false;
+        mediaResumePending = true;
+        mediaResumeUntilSeconds = nowSeconds + 2.0;
+        requestMediaPlay();
+    }
 
     double effectiveRate = desiredRate;
     double ratio = ratioCandidate;
@@ -389,7 +615,7 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     ring.readPos = juce::jmin(readPos, static_cast<double>(ring.totalWritten));
 
-    if (!isSilent)
+    if (shouldPushInput)
         ring.push(inputScratch);
 
     if (controlMode == 1)
@@ -568,8 +794,12 @@ void TranssamplerAudioProcessor::valueTreePropertyChanged(juce::ValueTree& treeW
     }
 }
 
-void TranssamplerAudioProcessor::parameterChanged(const juce::String&, float)
+void TranssamplerAudioProcessor::parameterChanged(const juce::String& parameterID, float newValue)
 {
+    if (parameterID == "mediaPauseEnabled")
+        setMediaPauseEnabled(newValue > 0.5f);
+    if (parameterID == "bufferPauseEnabled")
+        setBufferPauseEnabled(newValue > 0.5f);
     if (suppressSave)
         return;
     logMessage("parameterChanged()");
@@ -638,6 +868,40 @@ void TranssamplerAudioProcessor::handleAsyncUpdate()
 
     if (pendingSave.exchange(false))
         saveStateToFile();
+}
+
+void TranssamplerAudioProcessor::setMediaPauseEnabled(bool enabled)
+{
+    mediaPauseEnabled.store(enabled, std::memory_order_release);
+#if JUCE_WINDOWS
+    if (mediaWatcher)
+        mediaWatcher->setEnabled(enabled);
+#else
+    juce::ignoreUnused(enabled);
+#endif
+}
+
+void TranssamplerAudioProcessor::setBufferPauseEnabled(bool enabled)
+{
+    bufferPauseEnabled.store(enabled, std::memory_order_release);
+    if (!enabled)
+        bufferPauseActive = false;
+}
+
+void TranssamplerAudioProcessor::requestMediaPause()
+{
+#if JUCE_WINDOWS
+    if (mediaWatcher)
+        mediaWatcher->requestPause();
+#endif
+}
+
+void TranssamplerAudioProcessor::requestMediaPlay()
+{
+#if JUCE_WINDOWS
+    if (mediaWatcher)
+        mediaWatcher->requestPlay();
+#endif
 }
 
 void TranssamplerAudioProcessor::logMessage(const juce::String& message) const
@@ -748,6 +1012,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
         "Output Pitch (Hz)",
         pitchRange,
         440.0f));
+
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        "mediaPauseEnabled",
+        "Pause on New Track",
+        false));
+
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        "bufferPauseEnabled",
+        "Pause When Buffer Full",
+        false));
 
     return layout;
 }

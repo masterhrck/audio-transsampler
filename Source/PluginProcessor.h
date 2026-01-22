@@ -7,6 +7,7 @@
 #include <atomic>
 #include <vector>
 #include <algorithm>
+#include <memory>
 
 class TranssamplerAudioProcessorEditor;
 
@@ -79,6 +80,10 @@ private:
     void saveStateToFile();
     void loadStateFromFile();
     void logMessage(const juce::String& message) const;
+    void setMediaPauseEnabled(bool enabled);
+    void requestMediaPause();
+    void requestMediaPlay();
+    void setBufferPauseEnabled(bool enabled);
 
     struct RingBuffer
     {
@@ -97,6 +102,7 @@ private:
     };
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    struct MediaSessionWatcher;
 
     struct VisualHistory
     {
@@ -128,6 +134,14 @@ private:
     bool loadedFromFile = false;
     bool suppressSave = true;
     bool hostStateHasValues = false;
+    std::atomic<bool> mediaPauseEnabled{ false };
+    std::atomic<bool> bufferPauseEnabled{ false };
+    std::atomic<bool> mediaNewSong{ false };
+    bool drainingForNewSong = false;
+    bool mediaResumePending = false;
+    double mediaResumeUntilSeconds = 0.0;
+    bool bufferPauseActive = false;
+    std::unique_ptr<MediaSessionWatcher> mediaWatcher;
 
     std::atomic<float> detectedInputPitch{ 440.0f };
     std::atomic<float> detectedOutputPitch{ 440.0f };

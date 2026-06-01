@@ -66,11 +66,20 @@ public:
 
     void getVisualizationSnapshot(std::vector<VisPoint>& dest, int maxPoints) const;
     void getBufferSnapshot(std::vector<BufferPoint>& dest, int maxPoints) const;
+    void flushBuffer() noexcept;
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     int getMaxBufferSeconds() const noexcept { return maxBufferSeconds; }
     double getCurrentSampleRate() const noexcept { return snapshotSampleRate.load(std::memory_order_acquire); }
     float getDetectedInputPitch() const noexcept { return detectedInputPitch.load(std::memory_order_acquire); }
     float getDetectedOutputPitch() const noexcept { return detectedOutputPitch.load(std::memory_order_acquire); }
+    static constexpr bool supportsMediaSessionControl() noexcept
+    {
+       #if JUCE_WINDOWS || JUCE_MAC
+        return true;
+       #else
+        return false;
+       #endif
+    }
 
 private:
     void handleAsyncUpdate() override;
@@ -84,6 +93,8 @@ private:
     void requestMediaPause();
     void requestMediaPlay();
     void setBufferPauseEnabled(bool enabled);
+    juce::ValueTree migrateLoadedState(juce::ValueTree state);
+    void initialiseTargetRateFromInputIfNeeded();
 
     struct RingBuffer
     {
@@ -129,13 +140,15 @@ private:
     std::atomic<float> pendingTargetRate{ 44100.0f };
     std::atomic<bool> pendingOutputPitchUpdate{ false };
     std::atomic<float> pendingOutputPitch{ 440.0f };
+    std::atomic<bool> pendingBufferFlush{ false };
     std::atomic<bool> pendingSave{ false };
+    std::atomic<bool> targetRateNeedsInputInitialisation{ true };
     bool hasHostState = false;
     bool loadedFromFile = false;
     bool suppressSave = true;
     bool hostStateHasValues = false;
-    std::atomic<bool> mediaPauseEnabled{ false };
-    std::atomic<bool> bufferPauseEnabled{ false };
+    std::atomic<bool> mediaPauseEnabled{ true };
+    std::atomic<bool> bufferPauseEnabled{ true };
     std::atomic<bool> mediaNewSong{ false };
     bool drainingForNewSong = false;
     bool mediaResumePending = false;

@@ -11,6 +11,8 @@
  #include <winrt/Windows.Media.Control.h>
  #include <winrt/Windows.Foundation.h>
  #include <winrt/base.h>
+#elif JUCE_MAC
+ #include "MacMediaSessionWatcher.h"
 #endif
 
 namespace
@@ -19,6 +21,7 @@ namespace
     constexpr int kMinCapacitySamples = 2;
     constexpr float kMinTargetRate = 8000.0f;
     constexpr float kMaxTargetRate = 384000.0f;
+    constexpr int kStateSchemaVersion = 1;
 }
 
 #if JUCE_WINDOWS
@@ -81,7 +84,9 @@ private:
 
         while (running.load(std::memory_order_acquire))
         {
-            if (!enabledFlag.load(std::memory_order_acquire))
+            const bool enabled = enabledFlag.load(std::memory_order_acquire);
+            if (!enabled && !pendingPause.load(std::memory_order_acquire)
+                && !pendingPlay.load(std::memory_order_acquire))
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
@@ -96,6 +101,12 @@ private:
                         session.TryPauseAsync();
                     if (pendingPlay.exchange(false, std::memory_order_acq_rel))
                         session.TryPlayAsync();
+
+                    if (!enabled)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        continue;
+                    }
 
                     auto props = session.TryGetMediaPropertiesAsync().get();
                     const std::wstring title = props.Title().c_str();
@@ -136,6 +147,25 @@ private:
     std::thread worker;
     TrackCallback onTrackChanged;
 };
+#elif JUCE_MAC
+class TranssamplerAudioProcessor::MediaSessionWatcher
+{
+public:
+    using TrackCallback = std::function<void()>;
+
+    explicit MediaSessionWatcher(TrackCallback callback)
+        : watcher(std::move(callback))
+    {
+    }
+
+    void setEnabled(bool enabled) { watcher.setEnabled(enabled); }
+    void requestPause() { watcher.requestPause(); }
+    void requestPlay() { watcher.requestPlay(); }
+    void stop() { watcher.stop(); }
+
+private:
+    MacMediaSessionWatcher watcher;
+};
 #else
 class TranssamplerAudioProcessor::MediaSessionWatcher
 {
@@ -164,10 +194,11 @@ TranssamplerAudioProcessor::TranssamplerAudioProcessor()
     apvts.addParameterListener("controlMode", this);
     apvts.addParameterListener("inputPitch", this);
     apvts.addParameterListener("outputPitch", this);
+    apvts.addParameterListener("outputGainDb", this);
     apvts.addParameterListener("mediaPauseEnabled", this);
     apvts.addParameterListener("bufferPauseEnabled", this);
 
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_MAC
     mediaWatcher = std::make_unique<MediaSessionWatcher>([this]
     {
         mediaNewSong.store(true, std::memory_order_release);
@@ -188,10 +219,11 @@ TranssamplerAudioProcessor::~TranssamplerAudioProcessor()
     apvts.removeParameterListener("controlMode", this);
     apvts.removeParameterListener("inputPitch", this);
     apvts.removeParameterListener("outputPitch", this);
+    apvts.removeParameterListener("outputGainDb", this);
     apvts.removeParameterListener("mediaPauseEnabled", this);
     apvts.removeParameterListener("bufferPauseEnabled", this);
 
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_MAC
     if (mediaWatcher)
         mediaWatcher->stop();
     mediaWatcher.reset();
@@ -264,6 +296,8 @@ void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
         suppressSave = false;
     }
 
+    initialiseTargetRateFromInputIfNeeded();
+
     const int capacitySamples = juce::jmax(kMinCapacitySamples,
         static_cast<int>(std::ceil(maxBufferSeconds * sampleRate)) + 2);
     ring.prepare(getTotalNumInputChannels(), capacitySamples);
@@ -320,6 +354,21 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         ring.prepare(numChannels, capacitySamples);
     }
 
+    if (pendingBufferFlush.exchange(false, std::memory_order_acq_rel))
+    {
+        const bool shouldResumeMedia = drainingForNewSong || bufferPauseActive;
+        ring.reset();
+        snapshotTotalWritten.store(0, std::memory_order_release);
+        snapshotReadPos.store(0.0, std::memory_order_release);
+        mediaNewSong.store(false, std::memory_order_release);
+        drainingForNewSong = false;
+        mediaResumePending = false;
+        bufferPauseActive = false;
+
+        if (shouldResumeMedia)
+            requestMediaPlay();
+    }
+
     if (inputScratch.getNumChannels() != numChannels || inputScratch.getNumSamples() < numSamples)
         inputScratch.setSize(numChannels, numSamples, false, false, true);
 
@@ -340,6 +389,8 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const float targetRate = apvts.getRawParameterValue("targetRate")->load();
     const float inputPitch = apvts.getRawParameterValue("inputPitch")->load();
     const float outputPitch = apvts.getRawParameterValue("outputPitch")->load();
+    const float outputGain = juce::Decibels::decibelsToGain(
+        apvts.getRawParameterValue("outputGainDb")->load());
 
     double availableBefore = 0.0;
     bool bufferEmpty = true;
@@ -603,7 +654,7 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
-            const float value = ring.readInterpolated(ch, readPos, remaining);
+            const float value = ring.readInterpolated(ch, readPos, remaining) * outputGain;
             outputs[ch][sample] = value;
             outMin = juce::jmin(outMin, value);
             outMax = juce::jmax(outMax, value);
@@ -746,6 +797,7 @@ juce::AudioProcessorEditor* TranssamplerAudioProcessor::createEditor()
 void TranssamplerAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+    state.setProperty("schemaVersion", kStateSchemaVersion, nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary(*xml, destData);
 }
@@ -756,7 +808,7 @@ void TranssamplerAudioProcessor::setStateInformation(const void* data, int sizeI
     if (auto xmlState = getXmlFromBinary(data, sizeInBytes))
     {
         hasHostState = true;
-        forEachXmlChildElement(*xmlState, child)
+        for (auto* child : xmlState->getChildIterator())
         {
             if (child->hasAttribute("value"))
             {
@@ -765,7 +817,7 @@ void TranssamplerAudioProcessor::setStateInformation(const void* data, int sizeI
             }
         }
         suppressSave = !hostStateHasValues;
-        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+        apvts.replaceState(migrateLoadedState(juce::ValueTree::fromXml(*xmlState)));
     }
     else
     {
@@ -811,6 +863,7 @@ void TranssamplerAudioProcessor::saveStateToFile()
 {
     logMessage("saveStateToFile()");
     auto state = apvts.copyState();
+    state.setProperty("schemaVersion", kStateSchemaVersion, nullptr);
     if (auto xml = state.createXml())
     {
         const auto folder = configFile.getParentDirectory();
@@ -839,7 +892,7 @@ void TranssamplerAudioProcessor::loadStateFromFile()
 
     if (auto xml = juce::XmlDocument::parse(configFile))
     {
-        apvts.replaceState(juce::ValueTree::fromXml(*xml));
+        apvts.replaceState(migrateLoadedState(juce::ValueTree::fromXml(*xml)));
     }
     else
         logMessage("parse failed: " + configFile.getFullPathName());
@@ -870,10 +923,57 @@ void TranssamplerAudioProcessor::handleAsyncUpdate()
         saveStateToFile();
 }
 
+void TranssamplerAudioProcessor::flushBuffer() noexcept
+{
+    pendingBufferFlush.store(true, std::memory_order_release);
+}
+
+juce::ValueTree TranssamplerAudioProcessor::migrateLoadedState(juce::ValueTree state)
+{
+    const int schemaVersion = static_cast<int>(state.getProperty("schemaVersion", 0));
+    if (schemaVersion >= kStateSchemaVersion)
+    {
+        targetRateNeedsInputInitialisation.store(false, std::memory_order_release);
+        return state;
+    }
+
+    auto migrated = apvts.copyState();
+    for (const auto& legacyChild : state)
+    {
+        const auto parameterId = legacyChild.getProperty("id").toString();
+        if (parameterId == "targetRate"
+            || parameterId == "mediaPauseEnabled"
+            || parameterId == "bufferPauseEnabled")
+        {
+            continue;
+        }
+
+        auto migratedChild = migrated.getChildWithProperty("id", parameterId);
+        if (migratedChild.isValid())
+            migratedChild.setProperty("value", legacyChild.getProperty("value"), nullptr);
+    }
+
+    migrated.setProperty("schemaVersion", kStateSchemaVersion, nullptr);
+    targetRateNeedsInputInitialisation.store(true, std::memory_order_release);
+    return migrated;
+}
+
+void TranssamplerAudioProcessor::initialiseTargetRateFromInputIfNeeded()
+{
+    if (!targetRateNeedsInputInitialisation.exchange(false, std::memory_order_acq_rel))
+        return;
+
+    const float inputRate = juce::jlimit(
+        kMinTargetRate, kMaxTargetRate, static_cast<float>(currentSampleRate));
+    pendingTargetRate.store(inputRate, std::memory_order_release);
+    if (!pendingTargetUpdate.exchange(true, std::memory_order_acq_rel))
+        triggerAsyncUpdate();
+}
+
 void TranssamplerAudioProcessor::setMediaPauseEnabled(bool enabled)
 {
     mediaPauseEnabled.store(enabled, std::memory_order_release);
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_MAC
     if (mediaWatcher)
         mediaWatcher->setEnabled(enabled);
 #else
@@ -890,7 +990,7 @@ void TranssamplerAudioProcessor::setBufferPauseEnabled(bool enabled)
 
 void TranssamplerAudioProcessor::requestMediaPause()
 {
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_MAC
     if (mediaWatcher)
         mediaWatcher->requestPause();
 #endif
@@ -898,7 +998,7 @@ void TranssamplerAudioProcessor::requestMediaPause()
 
 void TranssamplerAudioProcessor::requestMediaPlay()
 {
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_MAC
     if (mediaWatcher)
         mediaWatcher->requestPlay();
 #endif
@@ -984,9 +1084,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
     auto range = juce::NormalisableRange<float>(8000.0f, 384000.0f, 1.0f, 0.5f);
     layout.add(std::make_unique<juce::AudioParameterFloat>(
         "targetRate",
-        "Input Sample Rate",
+        "Output Sample Rate",
         range,
-        32000.0f));
+        48000.0f));
 
     auto bufferRange = juce::NormalisableRange<float>(5.0f, 300.0f, 1.0f, 0.5f);
     layout.add(std::make_unique<juce::AudioParameterFloat>(
@@ -1013,15 +1113,21 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
         pitchRange,
         440.0f));
 
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        "outputGainDb",
+        "Output Volume (dB)",
+        juce::NormalisableRange<float>(-60.0f, 12.0f, 0.1f),
+        0.0f));
+
     layout.add(std::make_unique<juce::AudioParameterBool>(
         "mediaPauseEnabled",
         "Pause on New Track",
-        false));
+        true));
 
     layout.add(std::make_unique<juce::AudioParameterBool>(
         "bufferPauseEnabled",
         "Pause When Buffer Full",
-        false));
+        true));
 
     return layout;
 }

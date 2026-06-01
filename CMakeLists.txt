@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
 
+if (POLICY CMP0175)
+    set(CMAKE_POLICY_DEFAULT_CMP0175 OLD)
+endif()
+
 project(audio_transsampler VERSION 0.1.0)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -26,6 +30,8 @@ juce_add_plugin(Transsampler
     PLUGIN_CODE Tsm1
     FORMATS VST3 Standalone
     PRODUCT_NAME "Transsampler"
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT "Transsampler needs audio input access to process live audio."
 )
 
 set(ASIO_SDK_PATH "" CACHE PATH "Path to the Steinberg ASIO SDK (root folder)")
@@ -35,11 +41,17 @@ target_sources(Transsampler PRIVATE
     Source/PluginEditor.cpp
 )
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    target_sources(Transsampler PRIVATE
+        Source/MacMediaSessionWatcher.mm
+    )
+endif()
+
 target_include_directories(Transsampler PRIVATE
     Source
 )
 
-if (ASIO_SDK_PATH)
+if (WIN32 AND ASIO_SDK_PATH)
     target_include_directories(Transsampler PRIVATE
         "${ASIO_SDK_PATH}"
         "${ASIO_SDK_PATH}/common"
@@ -52,7 +64,6 @@ target_compile_definitions(Transsampler PRIVATE
     JUCE_USE_CURL=0
     JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_ASIO=1
 )
 
 target_link_libraries(Transsampler PRIVATE
@@ -63,7 +74,19 @@ target_link_libraries(Transsampler PRIVATE
 )
 
 if (WIN32)
+    if (ASIO_SDK_PATH)
+        target_compile_definitions(Transsampler PRIVATE JUCE_ASIO=1)
+    endif()
+
     target_link_libraries(Transsampler PRIVATE windowsapp)
+endif()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    add_custom_command(TARGET Transsampler_Standalone POST_BUILD
+        COMMAND /usr/bin/codesign --force --deep --sign - "$<TARGET_BUNDLE_DIR:Transsampler_Standalone>"
+        COMMENT "Applying ad-hoc signature to standalone app"
+        VERBATIM
+    )
 endif()
 
 juce_generate_juce_header(Transsampler)

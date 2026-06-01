@@ -26,7 +26,7 @@ private:
     juce::Slider rateSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAttachment;
     juce::Label inputRateLabel;
-    juce::TextButton resetRateButton { "Reset Rate" };
+    juce::TextButton resetRateButton { "Match Input" };
 
     juce::Label modeLabel;
     juce::TextButton sampleModeButton { "Sample Rate" };
@@ -45,10 +45,14 @@ private:
     juce::Label bufferLabel;
     juce::Slider bufferSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bufferAttachment;
+    juce::Label outputGainLabel;
+    juce::Slider outputGainSlider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputGainAttachment;
     juce::ToggleButton mediaPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> mediaPauseAttachment;
     juce::ToggleButton bufferPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bufferPauseAttachment;
+    juce::TextButton flushBufferButton { "Flush Buffer" };
     juce::TextButton settingsButton { "Settings" };
     bool showSettings = false;
 

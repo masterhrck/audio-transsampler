@@ -334,7 +334,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         updateControlMode();
     };
 
-    rateLabel.setText("Input Sample Rate", juce::dontSendNotification);
+    rateLabel.setText("Output Sample Rate", juce::dontSendNotification);
     rateLabel.setJustificationType(juce::Justification::centredLeft);
     rateLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
 
@@ -352,7 +352,16 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     bufferSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xfff4b350));
     bufferSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xfff0c274));
 
-    mediaPauseToggle.setButtonText("Pause on new track (GSMTC)");
+    outputGainLabel.setText("Volume (dB)", juce::dontSendNotification);
+    outputGainLabel.setJustificationType(juce::Justification::centred);
+    outputGainLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    outputGainSlider.setSliderStyle(juce::Slider::LinearVertical);
+    outputGainSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 72, 20);
+    outputGainSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xff9cff4f));
+    outputGainSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xff9cff4f));
+
+    mediaPauseToggle.setButtonText("Pause on new track");
     mediaPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
     mediaPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
     mediaPauseToggle.setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0x882dd8ff));
@@ -361,6 +370,23 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     bufferPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
     bufferPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
     bufferPauseToggle.setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0x882dd8ff));
+
+    if (!processor.supportsMediaSessionControl())
+    {
+        mediaPauseToggle.setButtonText("Pause on new track (unavailable)");
+        bufferPauseToggle.setButtonText("Pause when buffer full (unavailable)");
+        mediaPauseToggle.setEnabled(false);
+        bufferPauseToggle.setEnabled(false);
+    }
+
+    flushBufferButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    flushBufferButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
+    flushBufferButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    flushBufferButton.setLookAndFeel(&buttonLookAndFeel);
+    flushBufferButton.onClick = [this]
+    {
+        processor.flushBuffer();
+    };
 
     settingsButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1a232d));
     settingsButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
@@ -439,6 +465,8 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         processor.getAPVTS(), "targetRate", rateSlider);
     bufferAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "maxBufferSeconds", bufferSlider);
+    outputGainAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor.getAPVTS(), "outputGainDb", outputGainSlider);
     inputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "inputPitch", inputPitchSlider);
     outputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
@@ -468,8 +496,11 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     addAndMakeVisible(detectedOutputPitchLabel);
     addAndMakeVisible(bufferLabel);
     addAndMakeVisible(bufferSlider);
+    addAndMakeVisible(outputGainLabel);
+    addAndMakeVisible(outputGainSlider);
     addAndMakeVisible(mediaPauseToggle);
     addAndMakeVisible(bufferPauseToggle);
+    addAndMakeVisible(flushBufferButton);
     addAndMakeVisible(settingsButton);
     addAndMakeVisible(*display);
     addAndMakeVisible(*rateMarker);
@@ -485,6 +516,7 @@ TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor()
     resetRateButton.setLookAndFeel(nullptr);
     resetOutputPitchButton.setLookAndFeel(nullptr);
     applyDetectedButton.setLookAndFeel(nullptr);
+    flushBufferButton.setLookAndFeel(nullptr);
 }
 
 void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
@@ -554,7 +586,9 @@ void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
 void TranssamplerAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced(12);
-    auto top = bounds.removeFromTop(showSettings ? 240 : 180);
+    auto dashboard = bounds.removeFromTop(showSettings ? 270 : 210);
+    auto outputGainColumn = dashboard.removeFromRight(88);
+    auto top = dashboard.removeFromTop(showSettings ? 240 : 180);
     auto row = top.removeFromTop(26);
 
     modeLabel.setBounds(row.removeFromLeft(160));
@@ -562,7 +596,7 @@ void TranssamplerAudioProcessorEditor::resized()
 
     top.removeFromTop(6);
     auto panelRow = top.removeFromTop(120);
-    auto leftGroup = panelRow.removeFromLeft(bounds.getWidth() / 2);
+    auto leftGroup = panelRow.removeFromLeft(panelRow.getWidth() / 2);
     auto rightGroup = panelRow;
 
     samplePanelBounds = leftGroup.toNearestInt();
@@ -616,8 +650,12 @@ void TranssamplerAudioProcessorEditor::resized()
         bufferPauseToggle.setBounds(row.removeFromLeft(220));
     }
 
-    bounds.removeFromTop(8);
-    auto progressArea = bounds.removeFromTop(18);
+    outputGainLabel.setBounds(outputGainColumn.removeFromTop(20));
+    outputGainSlider.setBounds(outputGainColumn.reduced(8, 2));
+
+    dashboard.removeFromTop(8);
+    auto progressArea = dashboard.removeFromTop(22);
+    flushBufferButton.setBounds(progressArea.removeFromRight(120).reduced(0, 1));
     bufferProgressBounds = progressArea.reduced(8, 6);
     bounds.removeFromTop(6);
     display->setBounds(bounds);

@@ -4,7 +4,9 @@ if (POLICY CMP0175)
     set(CMAKE_POLICY_DEFAULT_CMP0175 OLD)
 endif()
 
-project(audio_transsampler VERSION 0.1.0)
+set(TRANSSAMPLER_VERSION "1.1.0" CACHE STRING "Transsampler version")
+
+project(audio_transsampler VERSION ${TRANSSAMPLER_VERSION})
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,6 +87,12 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     add_custom_command(TARGET Transsampler_Standalone POST_BUILD
         COMMAND /usr/bin/codesign --force --deep --sign - "$<TARGET_BUNDLE_DIR:Transsampler_Standalone>"
         COMMENT "Applying ad-hoc signature to standalone app"
+        VERBATIM
+    )
+
+    add_custom_command(TARGET Transsampler_VST3 POST_BUILD
+        COMMAND /usr/bin/codesign --force --deep --sign - "$<TARGET_BUNDLE_DIR:Transsampler_VST3>"
+        COMMENT "Applying ad-hoc signature to VST3 bundle"
         VERBATIM
     )
 endif()

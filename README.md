@@ -159,6 +159,21 @@ cp -R build/Transsampler_artefacts/Release/VST3/Transsampler.vst3 \
     "$HOME/Library/Audio/Plug-Ins/VST3/"
 ```
 
+## Publish a release
+
+After merging the intended release commit into `master`, push a numeric version tag:
+
+```bash
+git switch master
+git pull
+git tag 1.1
+git push origin 1.1
+```
+
+GitHub Actions builds native macOS and Windows archives, then publishes release `v1.1`
+with generated notes and both downloads attached. Future tags such as `1.2` follow the
+same process.
+
 ## Notes
 
 - Media-session pause controls use GSMTC on Windows and the system Now Playing session on macOS. They are disabled on platforms without a playback-session backend.

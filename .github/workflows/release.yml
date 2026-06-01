@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            platform: macos
+          - os: windows-2022
+            platform: windows
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate release tag
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Release tags must look like 1.1 or 1.1.0." >&2
+            exit 1
+          fi
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTRANSSAMPLER_VERSION=${{ github.ref_name }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          package="dist/Transsampler-$GITHUB_REF_NAME-macos"
+          mkdir -p "$package"
+          cp -R build/Transsampler_artefacts/Release/Standalone/Transsampler.app "$package/"
+          cp -R build/Transsampler_artefacts/Release/VST3/Transsampler.vst3 "$package/"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$package" "dist/Transsampler-$GITHUB_REF_NAME-macos.zip"
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = "dist/Transsampler-$env:GITHUB_REF_NAME-windows"
+          New-Item -ItemType Directory -Force -Path $package | Out-Null
+          Copy-Item build/Transsampler_artefacts/Release/Standalone/Transsampler.exe $package
+          Copy-Item build/Transsampler_artefacts/Release/VST3/Transsampler.vst3 $package -Recurse
+          Compress-Archive -Path $package `
+            -DestinationPath "dist/Transsampler-$env:GITHUB_REF_NAME-windows.zip"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/*.zip \
+            --verify-tag \
+            --generate-notes \
+            --fail-on-no-commits \
+            --title "v$GITHUB_REF_NAME"

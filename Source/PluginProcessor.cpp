@@ -21,7 +21,22 @@ namespace
     constexpr int kMinCapacitySamples = 2;
     constexpr float kMinTargetRate = 8000.0f;
     constexpr float kMaxTargetRate = 384000.0f;
-    constexpr int kStateSchemaVersion = 1;
+    constexpr int kStateSchemaVersion = 2;
+    constexpr float kEqQ = 1.41421356f;
+    constexpr std::array<float, TranssamplerAudioProcessor::eqBandCount> kEqBandFrequencies
+    {
+        31.0f, 63.0f, 125.0f, 250.0f, 500.0f,
+        1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+    };
+    constexpr std::array<const char*, TranssamplerAudioProcessor::eqBandCount> kEqBandLabels
+    {
+        "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"
+    };
+    constexpr std::array<const char*, TranssamplerAudioProcessor::eqBandCount> kEqBandParameterIDs
+    {
+        "eq31HzGainDb", "eq63HzGainDb", "eq125HzGainDb", "eq250HzGainDb", "eq500HzGainDb",
+        "eq1kHzGainDb", "eq2kHzGainDb", "eq4kHzGainDb", "eq8kHzGainDb", "eq16kHzGainDb"
+    };
 }
 
 #if JUCE_WINDOWS
@@ -197,6 +212,8 @@ TranssamplerAudioProcessor::TranssamplerAudioProcessor()
     apvts.addParameterListener("outputGainDb", this);
     apvts.addParameterListener("mediaPauseEnabled", this);
     apvts.addParameterListener("bufferPauseEnabled", this);
+    for (int band = 0; band < eqBandCount; ++band)
+        apvts.addParameterListener(getEqBandParameterID(band), this);
 
 #if JUCE_WINDOWS || JUCE_MAC
     mediaWatcher = std::make_unique<MediaSessionWatcher>([this]
@@ -222,6 +239,8 @@ TranssamplerAudioProcessor::~TranssamplerAudioProcessor()
     apvts.removeParameterListener("outputGainDb", this);
     apvts.removeParameterListener("mediaPauseEnabled", this);
     apvts.removeParameterListener("bufferPauseEnabled", this);
+    for (int band = 0; band < eqBandCount; ++band)
+        apvts.removeParameterListener(getEqBandParameterID(band), this);
 
 #if JUCE_WINDOWS || JUCE_MAC
     if (mediaWatcher)
@@ -301,6 +320,7 @@ void TranssamplerAudioProcessor::prepareToPlay(double sampleRate, int)
     const int capacitySamples = juce::jmax(kMinCapacitySamples,
         static_cast<int>(std::ceil(maxBufferSeconds * sampleRate)) + 2);
     ring.prepare(getTotalNumInputChannels(), capacitySamples);
+    prepareEq(getTotalNumOutputChannels(), sampleRate);
     inputScratch.setSize(getTotalNumInputChannels(), 0);
 
     const int fftSize = pitchFft.getSize();
@@ -352,12 +372,18 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         const int capacitySamples = juce::jmax(kMinCapacitySamples,
             static_cast<int>(std::ceil(maxBufferSeconds * currentSampleRate)) + 2);
         ring.prepare(numChannels, capacitySamples);
+        prepareEq(numChannels, currentSampleRate);
+    }
+    else if (numChannels != eqPreparedChannels)
+    {
+        prepareEq(numChannels, currentSampleRate);
     }
 
     if (pendingBufferFlush.exchange(false, std::memory_order_acq_rel))
     {
         const bool shouldResumeMedia = drainingForNewSong || bufferPauseActive;
         ring.reset();
+        resetEqFilters();
         snapshotTotalWritten.store(0, std::memory_order_release);
         snapshotReadPos.store(0.0, std::memory_order_release);
         mediaNewSong.store(false, std::memory_order_release);
@@ -637,9 +663,6 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     double readPos = ring.readPos;
     double remaining = ring.available();
 
-    float outMin = std::numeric_limits<float>::max();
-    float outMax = std::numeric_limits<float>::lowest();
-
     for (int sample = 0; sample < numSamples; ++sample)
     {
         if (remaining < 1.0)
@@ -647,21 +670,29 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
             for (int ch = 0; ch < numChannels; ++ch)
                 outputs[ch][sample] = 0.0f;
 
-            outMin = juce::jmin(outMin, 0.0f);
-            outMax = juce::jmax(outMax, 0.0f);
             continue;
         }
 
         for (int ch = 0; ch < numChannels; ++ch)
-        {
-            const float value = ring.readInterpolated(ch, readPos, remaining) * outputGain;
-            outputs[ch][sample] = value;
-            outMin = juce::jmin(outMin, value);
-            outMax = juce::jmax(outMax, value);
-        }
+            outputs[ch][sample] = ring.readInterpolated(ch, readPos, remaining) * outputGain;
 
         readPos += ratio;
         remaining -= ratio;
+    }
+
+    processEq(buffer, numChannels, numSamples);
+
+    float outMin = std::numeric_limits<float>::max();
+    float outMax = std::numeric_limits<float>::lowest();
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        const auto* readPtr = buffer.getReadPointer(ch);
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            const float value = readPtr[sample];
+            outMin = juce::jmin(outMin, value);
+            outMax = juce::jmax(outMax, value);
+        }
     }
 
     ring.readPos = juce::jmin(readPos, static_cast<double>(ring.totalWritten));
@@ -928,6 +959,99 @@ void TranssamplerAudioProcessor::flushBuffer() noexcept
     pendingBufferFlush.store(true, std::memory_order_release);
 }
 
+float TranssamplerAudioProcessor::getEqBandFrequency(int band) noexcept
+{
+    const int index = juce::jlimit(0, eqBandCount - 1, band);
+    return kEqBandFrequencies[static_cast<size_t>(index)];
+}
+
+juce::String TranssamplerAudioProcessor::getEqBandLabel(int band)
+{
+    const int index = juce::jlimit(0, eqBandCount - 1, band);
+    return kEqBandLabels[static_cast<size_t>(index)];
+}
+
+juce::String TranssamplerAudioProcessor::getEqBandParameterID(int band)
+{
+    const int index = juce::jlimit(0, eqBandCount - 1, band);
+    return kEqBandParameterIDs[static_cast<size_t>(index)];
+}
+
+void TranssamplerAudioProcessor::prepareEq(int numChannels, double sampleRate)
+{
+    eqPreparedChannels = juce::jmax(0, numChannels);
+    currentSampleRate = sampleRate;
+
+    for (auto& band : eqBands)
+        band.prepare(eqPreparedChannels);
+
+    lastEqGainsDb.fill(std::numeric_limits<float>::quiet_NaN());
+    eqCoefficientSampleRate = 0.0;
+    eqActive = false;
+    updateEqFilters();
+}
+
+void TranssamplerAudioProcessor::resetEqFilters() noexcept
+{
+    for (auto& band : eqBands)
+        band.reset();
+}
+
+void TranssamplerAudioProcessor::updateEqFilters()
+{
+    if (currentSampleRate <= 0.0)
+        return;
+
+    const bool sampleRateChanged = std::abs(eqCoefficientSampleRate - currentSampleRate) > 0.001;
+    bool nextEqActive = false;
+
+    for (int band = 0; band < eqBandCount; ++band)
+    {
+        float gainDb = 0.0f;
+        if (auto* value = apvts.getRawParameterValue(getEqBandParameterID(band)))
+            gainDb = value->load();
+
+        if (!std::isfinite(gainDb))
+            gainDb = 0.0f;
+
+        gainDb = juce::jlimit(-12.0f, 12.0f, gainDb);
+        nextEqActive = nextEqActive || std::abs(gainDb) > 0.001f;
+
+        if (sampleRateChanged || std::abs(gainDb - lastEqGainsDb[static_cast<size_t>(band)]) > 0.001f)
+        {
+            eqBands[static_cast<size_t>(band)].update(currentSampleRate, getEqBandFrequency(band), gainDb);
+            lastEqGainsDb[static_cast<size_t>(band)] = gainDb;
+        }
+    }
+
+    eqCoefficientSampleRate = currentSampleRate;
+
+    if (!nextEqActive && eqActive)
+        resetEqFilters();
+
+    eqActive = nextEqActive;
+}
+
+void TranssamplerAudioProcessor::processEq(juce::AudioBuffer<float>& buffer, int numChannels, int numSamples)
+{
+    updateEqFilters();
+
+    if (!eqActive)
+        return;
+
+    const int channels = juce::jmin(numChannels, eqPreparedChannels);
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        for (int ch = 0; ch < channels; ++ch)
+        {
+            float value = buffer.getSample(ch, sample);
+            for (auto& band : eqBands)
+                value = band.processSample(ch, value);
+            buffer.setSample(ch, sample, value);
+        }
+    }
+}
+
 juce::ValueTree TranssamplerAudioProcessor::migrateLoadedState(juce::ValueTree state)
 {
     const int schemaVersion = static_cast<int>(state.getProperty("schemaVersion", 0));
@@ -941,9 +1065,10 @@ juce::ValueTree TranssamplerAudioProcessor::migrateLoadedState(juce::ValueTree s
     for (const auto& legacyChild : state)
     {
         const auto parameterId = legacyChild.getProperty("id").toString();
-        if (parameterId == "targetRate"
-            || parameterId == "mediaPauseEnabled"
-            || parameterId == "bufferPauseEnabled")
+        if (schemaVersion < 1
+            && (parameterId == "targetRate"
+                || parameterId == "mediaPauseEnabled"
+                || parameterId == "bufferPauseEnabled"))
         {
             continue;
         }
@@ -954,7 +1079,7 @@ juce::ValueTree TranssamplerAudioProcessor::migrateLoadedState(juce::ValueTree s
     }
 
     migrated.setProperty("schemaVersion", kStateSchemaVersion, nullptr);
-    targetRateNeedsInputInitialisation.store(true, std::memory_order_release);
+    targetRateNeedsInputInitialisation.store(schemaVersion < 1, std::memory_order_release);
     return migrated;
 }
 
@@ -1119,6 +1244,23 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
         juce::NormalisableRange<float>(-60.0f, 12.0f, 0.1f),
         0.0f));
 
+    const auto eqAttributes = juce::AudioParameterFloatAttributes()
+        .withLabel("dB")
+        .withStringFromValueFunction([](float value, int)
+        {
+            return juce::String(value, 1) + " dB";
+        });
+    const auto eqRange = juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f);
+    for (int band = 0; band < eqBandCount; ++band)
+    {
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            getEqBandParameterID(band),
+            "EQ " + getEqBandLabel(band) + " Gain",
+            eqRange,
+            0.0f,
+            eqAttributes));
+    }
+
     layout.add(std::make_unique<juce::AudioParameterBool>(
         "mediaPauseEnabled",
         "Pause on New Track",
@@ -1203,6 +1345,64 @@ void TranssamplerAudioProcessor::RingBuffer::advanceRead(double samples)
 double TranssamplerAudioProcessor::RingBuffer::available() const
 {
     return static_cast<double>(totalWritten) - readPos;
+}
+
+void TranssamplerAudioProcessor::EqBand::prepare(int numChannels)
+{
+    channels.resize(static_cast<size_t>(juce::jmax(0, numChannels)));
+    reset();
+}
+
+void TranssamplerAudioProcessor::EqBand::reset() noexcept
+{
+    for (auto& channel : channels)
+    {
+        channel.z1 = 0.0f;
+        channel.z2 = 0.0f;
+    }
+}
+
+void TranssamplerAudioProcessor::EqBand::update(double sampleRate, float centreFrequency, float gainDb)
+{
+    if (sampleRate <= 0.0 || std::abs(gainDb) <= 0.001f)
+    {
+        b0 = 1.0f;
+        b1 = 0.0f;
+        b2 = 0.0f;
+        a1 = 0.0f;
+        a2 = 0.0f;
+        return;
+    }
+
+    const float nyquist = static_cast<float>(sampleRate * 0.5);
+    const float frequency = juce::jlimit(20.0f, nyquist * 0.9f, centreFrequency);
+    const float amplitude = std::sqrt(juce::Decibels::decibelsToGain(gainDb));
+    const float omega = juce::MathConstants<float>::twoPi * frequency / static_cast<float>(sampleRate);
+    const float sinOmega = std::sin(omega);
+    const float cosOmega = std::cos(omega);
+    const float alpha = sinOmega / (2.0f * kEqQ);
+
+    const float rawB0 = 1.0f + alpha * amplitude;
+    const float rawB1 = -2.0f * cosOmega;
+    const float rawB2 = 1.0f - alpha * amplitude;
+    const float rawA0 = 1.0f + alpha / amplitude;
+    const float rawA1 = -2.0f * cosOmega;
+    const float rawA2 = 1.0f - alpha / amplitude;
+
+    b0 = rawB0 / rawA0;
+    b1 = rawB1 / rawA0;
+    b2 = rawB2 / rawA0;
+    a1 = rawA1 / rawA0;
+    a2 = rawA2 / rawA0;
+}
+
+float TranssamplerAudioProcessor::EqBand::processSample(int channel, float input) noexcept
+{
+    auto& state = channels[static_cast<size_t>(channel)];
+    const float output = b0 * input + state.z1;
+    state.z1 = b1 * input - a1 * output + state.z2;
+    state.z2 = b2 * input - a2 * output;
+    return output;
 }
 
 void TranssamplerAudioProcessor::VisualHistory::push(const VisPoint& point) noexcept

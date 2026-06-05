@@ -72,6 +72,10 @@ public:
     double getCurrentSampleRate() const noexcept { return snapshotSampleRate.load(std::memory_order_acquire); }
     float getDetectedInputPitch() const noexcept { return detectedInputPitch.load(std::memory_order_acquire); }
     float getDetectedOutputPitch() const noexcept { return detectedOutputPitch.load(std::memory_order_acquire); }
+    static constexpr int eqBandCount = 10;
+    static float getEqBandFrequency(int band) noexcept;
+    static juce::String getEqBandLabel(int band);
+    static juce::String getEqBandParameterID(int band);
     static constexpr bool supportsMediaSessionControl() noexcept
     {
        #if JUCE_WINDOWS || JUCE_MAC
@@ -95,6 +99,10 @@ private:
     void setBufferPauseEnabled(bool enabled);
     juce::ValueTree migrateLoadedState(juce::ValueTree state);
     void initialiseTargetRateFromInputIfNeeded();
+    void prepareEq(int numChannels, double sampleRate);
+    void resetEqFilters() noexcept;
+    void updateEqFilters();
+    void processEq(juce::AudioBuffer<float>& buffer, int numChannels, int numSamples);
 
     struct RingBuffer
     {
@@ -125,10 +133,33 @@ private:
         int getWriteCounter() const noexcept;
     };
 
+    struct EqBand
+    {
+        struct ChannelState
+        {
+            float z1 = 0.0f;
+            float z2 = 0.0f;
+        };
+
+        void prepare(int numChannels);
+        void reset() noexcept;
+        void update(double sampleRate, float centreFrequency, float gainDb);
+        float processSample(int channel, float input) noexcept;
+
+        std::vector<ChannelState> channels;
+        float b0 = 1.0f;
+        float b1 = 0.0f;
+        float b2 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+    };
+
     juce::AudioProcessorValueTreeState apvts;
     juce::File configFile;
     RingBuffer ring;
     VisualHistory history;
+    std::array<EqBand, eqBandCount> eqBands;
+    std::array<float, eqBandCount> lastEqGainsDb{};
     juce::AudioBuffer<float> inputScratch;
 
     std::atomic<int64_t> snapshotTotalWritten{ 0 };
@@ -182,6 +213,9 @@ private:
 
     double currentSampleRate = 44100.0;
     int maxBufferSeconds = 30;
+    int eqPreparedChannels = 0;
+    double eqCoefficientSampleRate = 0.0;
+    bool eqActive = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TranssamplerAudioProcessor)
 };

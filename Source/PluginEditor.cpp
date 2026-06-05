@@ -361,6 +361,43 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     outputGainSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xff9cff4f));
     outputGainSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xff9cff4f));
 
+    eqTitleLabel.setText("Graphic EQ (+/-12 dB)", juce::dontSendNotification);
+    eqTitleLabel.setJustificationType(juce::Justification::centredLeft);
+    eqTitleLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    resetEqButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    resetEqButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
+    resetEqButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    resetEqButton.setLookAndFeel(&buttonLookAndFeel);
+    resetEqButton.onClick = [this]
+    {
+        for (int band = 0; band < kEqBandCount; ++band)
+        {
+            if (auto* param = processor.getAPVTS().getParameter(
+                    TranssamplerAudioProcessor::getEqBandParameterID(band)))
+            {
+                param->setValueNotifyingHost(param->convertTo0to1(0.0f));
+            }
+        }
+    };
+
+    for (int band = 0; band < kEqBandCount; ++band)
+    {
+        auto& label = eqBandLabels[static_cast<size_t>(band)];
+        label.setText(TranssamplerAudioProcessor::getEqBandLabel(band), juce::dontSendNotification);
+        label.setJustificationType(juce::Justification::centred);
+        label.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+        auto& slider = eqBandSliders[static_cast<size_t>(band)];
+        slider.setSliderStyle(juce::Slider::LinearVertical);
+        slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 46, 18);
+        slider.setDoubleClickReturnValue(true, 0.0);
+        slider.setColour(juce::Slider::thumbColourId, juce::Colour(0xff2dd8ff));
+        slider.setColour(juce::Slider::trackColourId, juce::Colour(0xff2dd8ff));
+        slider.setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffcfe7f0));
+        slider.setColour(juce::Slider::textBoxOutlineColourId, juce::Colour(0x33000000));
+    }
+
     mediaPauseToggle.setButtonText("Pause on new track");
     mediaPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
     mediaPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
@@ -467,6 +504,14 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         processor.getAPVTS(), "maxBufferSeconds", bufferSlider);
     outputGainAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "outputGainDb", outputGainSlider);
+    for (int band = 0; band < kEqBandCount; ++band)
+    {
+        eqBandAttachments[static_cast<size_t>(band)] =
+            std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+                processor.getAPVTS(),
+                TranssamplerAudioProcessor::getEqBandParameterID(band),
+                eqBandSliders[static_cast<size_t>(band)]);
+    }
     inputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "inputPitch", inputPitchSlider);
     outputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
@@ -498,6 +543,13 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     addAndMakeVisible(bufferSlider);
     addAndMakeVisible(outputGainLabel);
     addAndMakeVisible(outputGainSlider);
+    addAndMakeVisible(eqTitleLabel);
+    addAndMakeVisible(resetEqButton);
+    for (int band = 0; band < kEqBandCount; ++band)
+    {
+        addAndMakeVisible(eqBandLabels[static_cast<size_t>(band)]);
+        addAndMakeVisible(eqBandSliders[static_cast<size_t>(band)]);
+    }
     addAndMakeVisible(mediaPauseToggle);
     addAndMakeVisible(bufferPauseToggle);
     addAndMakeVisible(flushBufferButton);
@@ -508,7 +560,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     startTimerHz(10);
     updateControlMode();
 
-    setSize(1100, 420);
+    setSize(1100, 540);
 }
 
 TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor()
@@ -517,6 +569,7 @@ TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor()
     resetOutputPitchButton.setLookAndFeel(nullptr);
     applyDetectedButton.setLookAndFeel(nullptr);
     flushBufferButton.setLookAndFeel(nullptr);
+    resetEqButton.setLookAndFeel(nullptr);
 }
 
 void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
@@ -558,6 +611,7 @@ void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
     const juce::Colour panelBase(0x4a233846);
     drawPanelGlow(samplePanelBounds, !pitchActive, panelBase, juce::Colour(0xff2dd8ff));
     drawPanelGlow(pitchPanelBounds, pitchActive, panelBase, juce::Colour(0xff2dd8ff));
+    drawPanelGlow(eqPanelBounds, false, juce::Colour(0xff17242d), juce::Colour(0xff9cff4f));
 
     if (!bufferProgressBounds.isEmpty() && display)
     {
@@ -657,6 +711,24 @@ void TranssamplerAudioProcessorEditor::resized()
     auto progressArea = dashboard.removeFromTop(22);
     flushBufferButton.setBounds(progressArea.removeFromRight(120).reduced(0, 1));
     bufferProgressBounds = progressArea.reduced(8, 6);
+
+    bounds.removeFromTop(6);
+    auto eqArea = bounds.removeFromTop(112);
+    eqPanelBounds = eqArea.toNearestInt();
+    auto eqInner = eqPanelBounds.reduced(10, 8);
+    auto eqHeader = eqInner.removeFromTop(22);
+    resetEqButton.setBounds(eqHeader.removeFromRight(70).reduced(0, 2));
+    eqTitleLabel.setBounds(eqHeader);
+
+    auto bandArea = eqInner.reduced(2, 0);
+    const int bandWidth = bandArea.getWidth() / kEqBandCount;
+    for (int band = 0; band < kEqBandCount; ++band)
+    {
+        auto bandBounds = bandArea.removeFromLeft(bandWidth).reduced(2, 0);
+        eqBandLabels[static_cast<size_t>(band)].setBounds(bandBounds.removeFromTop(16));
+        eqBandSliders[static_cast<size_t>(band)].setBounds(bandBounds);
+    }
+
     bounds.removeFromTop(6);
     display->setBounds(bounds);
 }

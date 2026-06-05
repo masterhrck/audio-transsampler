@@ -3,6 +3,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <array>
+
 class TranssamplerAudioProcessor;
 
 class TranssamplerAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -19,6 +21,7 @@ private:
     class WaveformDisplay;
     void timerCallback() override;
     void updateControlMode();
+    static constexpr int kEqBandCount = 10;
 
     TranssamplerAudioProcessor& processor;
 
@@ -48,6 +51,12 @@ private:
     juce::Label outputGainLabel;
     juce::Slider outputGainSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputGainAttachment;
+    juce::Label eqTitleLabel;
+    juce::TextButton resetEqButton { "Flat" };
+    std::array<juce::Label, kEqBandCount> eqBandLabels;
+    std::array<juce::Slider, kEqBandCount> eqBandSliders;
+    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,
+        kEqBandCount> eqBandAttachments;
     juce::ToggleButton mediaPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> mediaPauseAttachment;
     juce::ToggleButton bufferPauseToggle;
@@ -58,6 +67,7 @@ private:
 
     juce::Rectangle<int> samplePanelBounds;
     juce::Rectangle<int> pitchPanelBounds;
+    juce::Rectangle<int> eqPanelBounds;
     juce::Rectangle<int> bufferProgressBounds;
 
     struct ButtonLookAndFeel final : juce::LookAndFeel_V4

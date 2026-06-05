@@ -195,18 +195,24 @@ private:
     void drawGlowDivider(juce::Graphics& g, float x, juce::Rectangle<float> area)
     {
         juce::Colour core(0xff2dd8ff);
-        juce::Colour edge(0x002dd8ff);
-        juce::ColourGradient glow(edge, x - 6.0f, area.getCentreY(), core, x, area.getCentreY(), true);
-        glow.addColour(1.0, edge);
-        g.setGradientFill(glow);
-        g.fillRect(juce::Rectangle<float>(x - 6.0f, area.getY(), 12.0f, area.getHeight()));
+        const float centreY = area.getCentreY();
+        const float notchHeight = juce::jmin(28.0f, area.getHeight() * 0.22f);
+        auto glowArea = juce::Rectangle<float>(x - 4.0f, centreY - notchHeight * 0.75f,
+            8.0f, notchHeight * 1.5f);
+        auto notchArea = juce::Rectangle<float>(x - 0.75f, centreY - notchHeight * 0.5f,
+            1.5f, notchHeight);
 
-        juce::ColourGradient vertical(core.withAlpha(0.0f), x, area.getY(),
-            core.withAlpha(0.0f), x, area.getBottom(), false);
-        vertical.addColour(0.5, core.withAlpha(0.9f));
-        vertical.addColour(1.0, core.withAlpha(0.0f));
-        g.setGradientFill(vertical);
-        g.fillRect(juce::Rectangle<float>(x - 0.75f, area.getY(), 1.5f, area.getHeight()));
+        juce::ColourGradient glow(core.withAlpha(0.0f), glowArea.getCentreX(), glowArea.getY(),
+            core.withAlpha(0.22f), glowArea.getCentreX(), glowArea.getCentreY(), false);
+        glow.addColour(1.0, core.withAlpha(0.0f));
+        g.setGradientFill(glow);
+        g.fillRoundedRectangle(glowArea, 4.0f);
+
+        juce::ColourGradient notch(core.withAlpha(0.0f), x, notchArea.getY(),
+            core.withAlpha(0.58f), x, notchArea.getCentreY(), false);
+        notch.addColour(1.0, core.withAlpha(0.0f));
+        g.setGradientFill(notch);
+        g.fillRoundedRectangle(notchArea, 1.0f);
     }
 
     void timerCallback() override

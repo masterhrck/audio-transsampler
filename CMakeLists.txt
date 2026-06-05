@@ -32,6 +32,8 @@ juce_add_plugin(Transsampler
     PLUGIN_CODE Tsm1
     FORMATS VST3 Standalone
     PRODUCT_NAME "Transsampler"
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Assets/AppIcon.png"
+    ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Assets/AppIconSmall.png"
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "Transsampler needs audio input access to process live audio."
 )

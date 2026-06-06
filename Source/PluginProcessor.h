@@ -64,7 +64,7 @@ public:
         float max = 0.0f;
     };
 
-    static constexpr int spectrogramBinCount = 512;
+    static constexpr int spectrogramBinCount = 1024;
     struct SpectrogramFrame
     {
         std::array<float, spectrogramBinCount> magnitudes{};

@@ -11,7 +11,8 @@ namespace
     constexpr int kBufferPoints = 256;
     constexpr int kTimerHz = 30;
     constexpr float kWindowSeconds = 2.0f;
-    constexpr int kSpectrogramFrames = 92;
+    constexpr int kSpectrogramFrames = 68;
+    constexpr float kSpectrogramMinHistoryAlpha = 0.36f;
     constexpr float kEqQ = 1.41421356f;
 }
 
@@ -415,6 +416,14 @@ private:
         return amber.interpolatedWith(peak, (v - 0.86f) / 0.14f).withAlpha(0.88f);
     }
 
+    static float spectralHistoryAlpha(int row, int rows)
+    {
+        const float age = 1.0f - static_cast<float>(row)
+            / static_cast<float>(juce::jmax(1, rows - 1));
+        return kSpectrogramMinHistoryAlpha
+            + (1.0f - kSpectrogramMinHistoryAlpha) * std::pow(juce::jlimit(0.0f, 1.0f, age), 0.72f);
+    }
+
     float getMaxFrequency() const
     {
         const float nyquist = static_cast<float>(processor.getCurrentSampleRate() * 0.5);
@@ -745,24 +754,24 @@ private:
             {
                 const auto& frame = frames[static_cast<size_t>(frames.size() - 1 - row)];
                 const float y = plot.getY() + static_cast<float>(row) * rowHeight;
-                const float ageFade = 1.0f - static_cast<float>(row) / static_cast<float>(juce::jmax(1, rows));
+                const float historyAlpha = spectralHistoryAlpha(row, rows);
 
                 for (int bin = 0; bin < TranssamplerAudioProcessor::spectrogramBinCount; ++bin)
                 {
-                    const float magnitude = frame.magnitudes[static_cast<size_t>(bin)] * (0.42f + 0.58f * ageFade);
+                    const float magnitude = frame.magnitudes[static_cast<size_t>(bin)];
                     if (magnitude <= 0.01f)
                         continue;
 
-                    g.setColour(spectralColour(magnitude));
+                    g.setColour(spectralColour(magnitude).withMultipliedAlpha(historyAlpha));
                     g.fillRect(plot.getX() + static_cast<float>(bin) * binWidth, y,
                         juce::jmax(1.0f, binWidth + 0.5f), rowHeight + 0.5f);
                 }
             }
         }
 
-        juce::ColourGradient veil(juce::Colour(0x05000000), plot.getX(), plot.getY(),
-            juce::Colour(0xaa000000), plot.getX(), plot.getBottom(), false);
-        veil.addColour(0.45, juce::Colour(0x22000000));
+        juce::ColourGradient veil(juce::Colour(0x00000000), plot.getX(), plot.getY(),
+            juce::Colour(0x44000000), plot.getX(), plot.getBottom(), false);
+        veil.addColour(0.55, juce::Colour(0x10000000));
         g.setGradientFill(veil);
         g.fillRect(plot);
 

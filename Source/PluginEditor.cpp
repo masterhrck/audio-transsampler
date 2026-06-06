@@ -1,12 +1,19 @@
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 
+#include <cmath>
+#include <complex>
+#include <limits>
+
 namespace
 {
     constexpr int kDisplayPoints = 512;
     constexpr int kBufferPoints = 256;
     constexpr int kTimerHz = 30;
     constexpr float kWindowSeconds = 2.0f;
+    constexpr int kSpectrogramFrames = 68;
+    constexpr float kSpectrogramMinHistoryAlpha = 0.34f;
+    constexpr float kEqQ = 1.41421356f;
 }
 
 class TranssamplerAudioProcessorEditor::WaveformDisplay final : public juce::Component,
@@ -195,18 +202,24 @@ private:
     void drawGlowDivider(juce::Graphics& g, float x, juce::Rectangle<float> area)
     {
         juce::Colour core(0xff2dd8ff);
-        juce::Colour edge(0x002dd8ff);
-        juce::ColourGradient glow(edge, x - 6.0f, area.getCentreY(), core, x, area.getCentreY(), true);
-        glow.addColour(1.0, edge);
-        g.setGradientFill(glow);
-        g.fillRect(juce::Rectangle<float>(x - 6.0f, area.getY(), 12.0f, area.getHeight()));
+        const float centreY = area.getCentreY();
+        const float notchHeight = juce::jmin(28.0f, area.getHeight() * 0.22f);
+        auto glowArea = juce::Rectangle<float>(x - 4.0f, centreY - notchHeight * 0.75f,
+            8.0f, notchHeight * 1.5f);
+        auto notchArea = juce::Rectangle<float>(x - 0.75f, centreY - notchHeight * 0.5f,
+            1.5f, notchHeight);
 
-        juce::ColourGradient vertical(core.withAlpha(0.0f), x, area.getY(),
-            core.withAlpha(0.0f), x, area.getBottom(), false);
-        vertical.addColour(0.5, core.withAlpha(0.9f));
-        vertical.addColour(1.0, core.withAlpha(0.0f));
-        g.setGradientFill(vertical);
-        g.fillRect(juce::Rectangle<float>(x - 0.75f, area.getY(), 1.5f, area.getHeight()));
+        juce::ColourGradient glow(core.withAlpha(0.0f), glowArea.getCentreX(), glowArea.getY(),
+            core.withAlpha(0.22f), glowArea.getCentreX(), glowArea.getCentreY(), false);
+        glow.addColour(1.0, core.withAlpha(0.0f));
+        g.setGradientFill(glow);
+        g.fillRoundedRectangle(glowArea, 4.0f);
+
+        juce::ColourGradient notch(core.withAlpha(0.0f), x, notchArea.getY(),
+            core.withAlpha(0.58f), x, notchArea.getCentreY(), false);
+        notch.addColour(1.0, core.withAlpha(0.0f));
+        g.setGradientFill(notch);
+        g.fillRoundedRectangle(notchArea, 1.0f);
     }
 
     void timerCallback() override
@@ -247,6 +260,715 @@ private:
     std::vector<TranssamplerAudioProcessor::BufferPoint> smoothedBufferPoints;
 
     friend class TranssamplerAudioProcessorEditor;
+};
+
+class TranssamplerAudioProcessorEditor::SpectralEqDisplay final : public juce::Component,
+                                                                  private juce::Timer
+{
+public:
+    explicit SpectralEqDisplay(TranssamplerAudioProcessor& proc)
+        : processor(proc)
+    {
+        setMouseCursor(juce::MouseCursor::CrosshairCursor);
+        startTimerHz(kTimerHz);
+    }
+
+    ~SpectralEqDisplay() override
+    {
+        endGesture();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto bounds = getLocalBounds().toFloat();
+
+        juce::ColourGradient background(juce::Colour(0xff18252e), bounds.getTopLeft(),
+            juce::Colour(0xff0c1319), bounds.getBottomRight(), false);
+        g.setGradientFill(background);
+        g.fillRoundedRectangle(bounds, 10.0f);
+
+        auto plot = getPlotBounds();
+        drawSpectrogram(g, plot);
+        drawGrid(g, plot);
+        drawResponse(g, plot);
+        drawNodes(g, plot);
+        drawFooter(g, plot);
+    }
+
+    void mouseMove(const juce::MouseEvent& event) override
+    {
+        const int nextHover = findClosestBand(event.position, 24.0f);
+        if (nextHover != hoverBand)
+        {
+            hoverBand = nextHover;
+            repaint();
+        }
+    }
+
+    void mouseExit(const juce::MouseEvent&) override
+    {
+        hoverBand = -1;
+        repaint();
+    }
+
+    void mouseDown(const juce::MouseEvent& event) override
+    {
+        if (!getPlotBounds().contains(event.position))
+            return;
+
+        if (event.mods.isPopupMenu())
+        {
+            const int band = findClosestBand(event.position, 28.0f);
+            if (band >= 0)
+                deleteBand(band);
+            else
+                addBandAt(event.position);
+
+            repaint();
+            return;
+        }
+
+        selectedBand = findClosestBand(event.position, 28.0f);
+        if (selectedBand < 0)
+            selectedBand = findClosestBandByFrequency(event.position.x);
+
+        if (selectedBand < 0)
+            return;
+
+        beginGesture(selectedBand);
+        updateBandFromPoint(selectedBand, event.position);
+        repaint();
+    }
+
+    void mouseDrag(const juce::MouseEvent& event) override
+    {
+        if (selectedBand < 0)
+            return;
+
+        updateBandFromPoint(selectedBand, event.position);
+        repaint();
+    }
+
+    void mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel) override
+    {
+        if (!getPlotBounds().contains(event.position))
+            return;
+
+        const int band = findWheelTargetBand(event.position);
+        if (band < 0)
+            return;
+
+        const float fineScale = event.mods.isShiftDown() ? 0.25f : 1.0f;
+        const float coarseScale = event.mods.isCommandDown() || event.mods.isCtrlDown() ? 2.0f : 1.0f;
+        const float scrollDelta = wheel.deltaY * (wheel.isReversed ? -1.0f : 1.0f);
+        const float deltaDb = scrollDelta * 6.0f * fineScale * coarseScale;
+        if (std::abs(deltaDb) < 0.01f)
+            return;
+
+        nudgeBandGain(band, deltaDb);
+        selectedBand = band;
+        hoverBand = band;
+        repaint();
+    }
+
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        endGesture();
+        selectedBand = -1;
+        repaint();
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent& event) override
+    {
+        if (event.mods.isPopupMenu())
+            return;
+
+        const int band = findClosestBand(event.position, 32.0f);
+        if (band >= 0)
+        {
+            setParameter(TranssamplerAudioProcessor::getEqBandGainParameterID(band), 0.0f);
+            selectedBand = band;
+            repaint();
+        }
+    }
+
+private:
+    juce::Rectangle<float> getPlotBounds() const
+    {
+        auto area = getLocalBounds().toFloat().reduced(14.0f, 8.0f);
+        area.removeFromTop(28.0f);
+        area.removeFromBottom(18.0f);
+        return area;
+    }
+
+    static juce::Colour spectralColour(float value)
+    {
+        const float v = std::pow(juce::jlimit(0.0f, 1.0f, value), 0.82f);
+        const juce::Colour low(0xff081117);
+        const juce::Colour deep(0xff12344a);
+        const juce::Colour cyan(0xff2dd8ff);
+        const juce::Colour mint(0xff74ead0);
+        const juce::Colour amber(0xfff4b350);
+        const juce::Colour peak(0xfffff3bd);
+
+        if (v < 0.20f)
+            return low.interpolatedWith(deep, smoothStep(v / 0.20f)).withAlpha(0.26f + v * 0.9f);
+        if (v < 0.48f)
+            return deep.interpolatedWith(cyan, smoothStep((v - 0.20f) / 0.28f)).withAlpha(0.58f);
+        if (v < 0.70f)
+            return cyan.interpolatedWith(mint, smoothStep((v - 0.48f) / 0.22f)).withAlpha(0.72f);
+        if (v < 0.88f)
+            return mint.interpolatedWith(amber, smoothStep((v - 0.70f) / 0.18f)).withAlpha(0.82f);
+        return amber.interpolatedWith(peak, smoothStep((v - 0.88f) / 0.12f)).withAlpha(0.92f);
+    }
+
+    static float smoothStep(float value)
+    {
+        const float x = juce::jlimit(0.0f, 1.0f, value);
+        return x * x * (3.0f - 2.0f * x);
+    }
+
+    static float spectralHistoryAlpha(float row, int rows)
+    {
+        const float age = 1.0f - static_cast<float>(row)
+            / static_cast<float>(juce::jmax(1, rows - 1));
+        return kSpectrogramMinHistoryAlpha
+            + (1.0f - kSpectrogramMinHistoryAlpha) * std::pow(juce::jlimit(0.0f, 1.0f, age), 0.72f);
+    }
+
+    static float sampleFrameMagnitude(const TranssamplerAudioProcessor::SpectrogramFrame& frame, float binPosition)
+    {
+        const int lastBin = TranssamplerAudioProcessor::spectrogramBinCount - 1;
+        const float clamped = juce::jlimit(0.0f, static_cast<float>(lastBin), binPosition);
+        const int bin0 = juce::jlimit(0, lastBin, static_cast<int>(std::floor(clamped)));
+        const int bin1 = juce::jmin(lastBin, bin0 + 1);
+        const float blend = clamped - static_cast<float>(bin0);
+        const float a = frame.magnitudes[static_cast<size_t>(bin0)];
+        const float b = frame.magnitudes[static_cast<size_t>(bin1)];
+        return a + (b - a) * blend;
+    }
+
+    float sampleSpectrogramMagnitude(float binPosition, float framePosition, int rows) const
+    {
+        const int row0 = juce::jlimit(0, rows - 1, static_cast<int>(std::floor(framePosition)));
+        const int row1 = juce::jmin(rows - 1, row0 + 1);
+        const float blend = framePosition - static_cast<float>(row0);
+        const auto& newerFrame = frames[static_cast<size_t>(frames.size() - 1 - row0)];
+        const auto& olderFrame = frames[static_cast<size_t>(frames.size() - 1 - row1)];
+        const float newer = sampleFrameMagnitude(newerFrame, binPosition);
+        const float older = sampleFrameMagnitude(olderFrame, binPosition);
+        return newer + (older - newer) * blend;
+    }
+
+    float getMaxFrequency() const
+    {
+        const float nyquist = static_cast<float>(processor.getCurrentSampleRate() * 0.5);
+        return juce::jlimit(TranssamplerAudioProcessor::eqMinFrequencyHz + 1.0f,
+            TranssamplerAudioProcessor::eqMaxFrequencyHz,
+            juce::jmin(TranssamplerAudioProcessor::eqMaxFrequencyHz, nyquist * 0.9f));
+    }
+
+    float normaliseFrequency(float frequencyHz) const
+    {
+        const float minLog = std::log(TranssamplerAudioProcessor::eqMinFrequencyHz);
+        const float maxLog = std::log(getMaxFrequency());
+        const float clamped = juce::jlimit(TranssamplerAudioProcessor::eqMinFrequencyHz,
+            getMaxFrequency(), frequencyHz);
+        return (std::log(clamped) - minLog) / juce::jmax(0.001f, maxLog - minLog);
+    }
+
+    float frequencyFromNormalised(float normalised) const
+    {
+        const float minLog = std::log(TranssamplerAudioProcessor::eqMinFrequencyHz);
+        const float maxLog = std::log(getMaxFrequency());
+        return std::exp(minLog + (maxLog - minLog) * juce::jlimit(0.0f, 1.0f, normalised));
+    }
+
+    float xForFrequency(juce::Rectangle<float> plot, float frequencyHz) const
+    {
+        return plot.getX() + plot.getWidth() * normaliseFrequency(frequencyHz);
+    }
+
+    float frequencyForX(juce::Rectangle<float> plot, float x) const
+    {
+        const float normalised = (x - plot.getX()) / juce::jmax(1.0f, plot.getWidth());
+        return frequencyFromNormalised(normalised);
+    }
+
+    float yForGain(juce::Rectangle<float> plot, float gainDb) const
+    {
+        const float normalised = (TranssamplerAudioProcessor::eqMaxGainDb - gainDb)
+            / (TranssamplerAudioProcessor::eqMaxGainDb - TranssamplerAudioProcessor::eqMinGainDb);
+        return plot.getY() + plot.getHeight() * juce::jlimit(0.0f, 1.0f, normalised);
+    }
+
+    float gainForY(juce::Rectangle<float> plot, float y) const
+    {
+        const float normalised = (y - plot.getY()) / juce::jmax(1.0f, plot.getHeight());
+        return TranssamplerAudioProcessor::eqMaxGainDb
+            - juce::jlimit(0.0f, 1.0f, normalised)
+                * (TranssamplerAudioProcessor::eqMaxGainDb - TranssamplerAudioProcessor::eqMinGainDb);
+    }
+
+    bool isBandEnabled(int band) const
+    {
+        if (auto* value = processor.getAPVTS().getRawParameterValue(
+                TranssamplerAudioProcessor::getEqBandEnabledParameterID(band)))
+        {
+            return value->load() > 0.5f;
+        }
+
+        return band < TranssamplerAudioProcessor::defaultEqBandCount;
+    }
+
+    float getBandFrequency(int band) const
+    {
+        if (auto* value = processor.getAPVTS().getRawParameterValue(
+                TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band)))
+        {
+            return value->load();
+        }
+
+        return TranssamplerAudioProcessor::getEqBandDefaultFrequency(band);
+    }
+
+    float getBandGain(int band) const
+    {
+        if (auto* value = processor.getAPVTS().getRawParameterValue(
+                TranssamplerAudioProcessor::getEqBandGainParameterID(band)))
+        {
+            return value->load();
+        }
+
+        return 0.0f;
+    }
+
+    int getFirstInactiveBand() const
+    {
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+            if (!isBandEnabled(band))
+                return band;
+
+        return -1;
+    }
+
+    juce::Point<float> getBandPoint(int band, juce::Rectangle<float> plot) const
+    {
+        return
+        {
+            xForFrequency(plot, getBandFrequency(band)),
+            yForGain(plot, getBandGain(band))
+        };
+    }
+
+    int findClosestBand(juce::Point<float> point, float maxDistance) const
+    {
+        const auto plot = getPlotBounds();
+        int closest = -1;
+        float closestDistance = maxDistance;
+
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+        {
+            if (!isBandEnabled(band))
+                continue;
+
+            const auto bandPoint = getBandPoint(band, plot);
+            const float distance = bandPoint.getDistanceFrom(point);
+            if (distance < closestDistance)
+            {
+                closest = band;
+                closestDistance = distance;
+            }
+        }
+
+        return closest;
+    }
+
+    int findClosestBandByFrequency(float x) const
+    {
+        const auto plot = getPlotBounds();
+        int closest = -1;
+        float closestDistance = std::numeric_limits<float>::max();
+
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+        {
+            if (!isBandEnabled(band))
+                continue;
+
+            const float distance = std::abs(xForFrequency(plot, getBandFrequency(band)) - x);
+            if (distance < closestDistance)
+            {
+                closest = band;
+                closestDistance = distance;
+            }
+        }
+
+        return closest;
+    }
+
+    int findWheelTargetBand(juce::Point<float> point) const
+    {
+        if (hoverBand >= 0 && isBandEnabled(hoverBand))
+            return hoverBand;
+
+        const int nearestPoint = findClosestBand(point, 32.0f);
+        if (nearestPoint >= 0)
+            return nearestPoint;
+
+        if (selectedBand >= 0 && isBandEnabled(selectedBand))
+            return selectedBand;
+
+        return findClosestBandByFrequency(point.x);
+    }
+
+    void setParameter(const juce::String& parameterID, float value)
+    {
+        if (auto* param = processor.getAPVTS().getParameter(parameterID))
+            param->setValueNotifyingHost(param->convertTo0to1(value));
+    }
+
+    void nudgeBandGain(int band, float deltaDb)
+    {
+        if (!isBandEnabled(band))
+            return;
+
+        if (auto* param = processor.getAPVTS().getParameter(
+                TranssamplerAudioProcessor::getEqBandGainParameterID(band)))
+        {
+            const float nextGain = juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
+                TranssamplerAudioProcessor::eqMaxGainDb, getBandGain(band) + deltaDb);
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->convertTo0to1(nextGain));
+            param->endChangeGesture();
+        }
+    }
+
+    void deleteBand(int band)
+    {
+        endGesture();
+        setParameter(TranssamplerAudioProcessor::getEqBandGainParameterID(band), 0.0f);
+        setParameter(TranssamplerAudioProcessor::getEqBandEnabledParameterID(band), 0.0f);
+        if (hoverBand == band)
+            hoverBand = -1;
+        if (selectedBand == band)
+            selectedBand = -1;
+    }
+
+    void addBandAt(juce::Point<float> point)
+    {
+        const int band = getFirstInactiveBand();
+        if (band < 0)
+            return;
+
+        const auto plot = getPlotBounds();
+        const float frequencyHz = juce::jlimit(TranssamplerAudioProcessor::eqMinFrequencyHz,
+            getMaxFrequency(), frequencyForX(plot, point.x));
+        const float gainDb = juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
+            TranssamplerAudioProcessor::eqMaxGainDb, gainForY(plot, point.y));
+
+        setParameter(TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band), frequencyHz);
+        setParameter(TranssamplerAudioProcessor::getEqBandGainParameterID(band), gainDb);
+        setParameter(TranssamplerAudioProcessor::getEqBandEnabledParameterID(band), 1.0f);
+        selectedBand = band;
+        hoverBand = band;
+    }
+
+    void beginGesture(int band)
+    {
+        if (band < 0 || gestureBand == band)
+            return;
+
+        endGesture();
+        gestureBand = band;
+        if (auto* gain = processor.getAPVTS().getParameter(
+                TranssamplerAudioProcessor::getEqBandGainParameterID(band)))
+            gain->beginChangeGesture();
+        if (auto* frequency = processor.getAPVTS().getParameter(
+                TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band)))
+            frequency->beginChangeGesture();
+    }
+
+    void endGesture()
+    {
+        if (gestureBand < 0)
+            return;
+
+        if (auto* gain = processor.getAPVTS().getParameter(
+                TranssamplerAudioProcessor::getEqBandGainParameterID(gestureBand)))
+            gain->endChangeGesture();
+        if (auto* frequency = processor.getAPVTS().getParameter(
+                TranssamplerAudioProcessor::getEqBandFrequencyParameterID(gestureBand)))
+            frequency->endChangeGesture();
+        gestureBand = -1;
+    }
+
+    void updateBandFromPoint(int band, juce::Point<float> point)
+    {
+        const auto plot = getPlotBounds();
+        const float frequencyHz = juce::jlimit(TranssamplerAudioProcessor::eqMinFrequencyHz,
+            getMaxFrequency(), frequencyForX(plot, point.x));
+        const float gainDb = juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
+            TranssamplerAudioProcessor::eqMaxGainDb, gainForY(plot, point.y));
+
+        setParameter(TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band), frequencyHz);
+        setParameter(TranssamplerAudioProcessor::getEqBandGainParameterID(band), gainDb);
+    }
+
+    float bandResponseDb(float frequencyHz, float centreFrequencyHz, float gainDb) const
+    {
+        if (std::abs(gainDb) <= 0.001f)
+            return 0.0f;
+
+        const float sampleRate = static_cast<float>(juce::jmax(1.0, processor.getCurrentSampleRate()));
+        const float frequency = juce::jlimit(TranssamplerAudioProcessor::eqMinFrequencyHz,
+            sampleRate * 0.45f, centreFrequencyHz);
+        const float amplitude = std::sqrt(juce::Decibels::decibelsToGain(gainDb));
+        const float omega = juce::MathConstants<float>::twoPi * frequency / sampleRate;
+        const float sinOmega = std::sin(omega);
+        const float cosOmega = std::cos(omega);
+        const float alpha = sinOmega / (2.0f * kEqQ);
+
+        const float rawB0 = 1.0f + alpha * amplitude;
+        const float rawB1 = -2.0f * cosOmega;
+        const float rawB2 = 1.0f - alpha * amplitude;
+        const float rawA0 = 1.0f + alpha / amplitude;
+        const float rawA1 = -2.0f * cosOmega;
+        const float rawA2 = 1.0f - alpha / amplitude;
+
+        const float b0 = rawB0 / rawA0;
+        const float b1 = rawB1 / rawA0;
+        const float b2 = rawB2 / rawA0;
+        const float a1 = rawA1 / rawA0;
+        const float a2 = rawA2 / rawA0;
+
+        const float targetOmega = juce::MathConstants<float>::twoPi * frequencyHz / sampleRate;
+        const std::complex<float> z1(std::cos(-targetOmega), std::sin(-targetOmega));
+        const auto z2 = z1 * z1;
+        const auto numerator = b0 + b1 * z1 + b2 * z2;
+        const auto denominator = 1.0f + a1 * z1 + a2 * z2;
+        return juce::Decibels::gainToDecibels(std::abs(numerator / denominator), -48.0f);
+    }
+
+    float responseDbAt(float frequencyHz) const
+    {
+        float response = 0.0f;
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+        {
+            if (!isBandEnabled(band))
+                continue;
+
+            response += bandResponseDb(frequencyHz, getBandFrequency(band), getBandGain(band));
+        }
+
+        return juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
+            TranssamplerAudioProcessor::eqMaxGainDb, response);
+    }
+
+    void drawSpectrogram(juce::Graphics& g, juce::Rectangle<float> plot)
+    {
+        g.saveState();
+        g.reduceClipRegion(plot.toNearestInt());
+
+        g.setColour(juce::Colour(0xff071016));
+        g.fillRect(plot);
+
+        if (frames.empty())
+        {
+            juce::ColourGradient idle(juce::Colour(0x302dd8ff), plot.getTopLeft(),
+                juce::Colour(0x10f4b350), plot.getBottomRight(), false);
+            g.setGradientFill(idle);
+            g.fillRect(plot);
+        }
+        else
+        {
+            const int rows = juce::jmin(static_cast<int>(frames.size()), kSpectrogramFrames);
+            const auto imageArea = plot.toNearestInt();
+            const int imageWidth = juce::jmax(1, imageArea.getWidth());
+            const int imageHeight = juce::jmax(1, imageArea.getHeight());
+            juce::Image spectrogramImage(juce::Image::ARGB, imageWidth, imageHeight, true);
+            const float binScale = static_cast<float>(TranssamplerAudioProcessor::spectrogramBinCount - 1)
+                / static_cast<float>(juce::jmax(1, imageWidth - 1));
+            const float frameScale = static_cast<float>(rows - 1)
+                / static_cast<float>(juce::jmax(1, imageHeight - 1));
+
+            juce::Image::BitmapData pixels(spectrogramImage, juce::Image::BitmapData::writeOnly);
+            for (int y = 0; y < imageHeight; ++y)
+            {
+                const float framePosition = static_cast<float>(y) * frameScale;
+                const float historyAlpha = spectralHistoryAlpha(framePosition, rows);
+
+                for (int x = 0; x < imageWidth; ++x)
+                {
+                    const float magnitude = sampleSpectrogramMagnitude(static_cast<float>(x) * binScale,
+                        framePosition, rows);
+                    if (magnitude <= 0.006f)
+                        continue;
+
+                    pixels.setPixelColour(x, y, spectralColour(magnitude).withMultipliedAlpha(historyAlpha));
+                }
+            }
+
+            g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+            g.drawImageAt(spectrogramImage, imageArea.getX(), imageArea.getY());
+        }
+
+        juce::ColourGradient veil(juce::Colour(0x00000000), plot.getX(), plot.getY(),
+            juce::Colour(0x22000000), plot.getX(), plot.getBottom(), false);
+        veil.addColour(0.60, juce::Colour(0x08000000));
+        g.setGradientFill(veil);
+        g.fillRect(plot);
+
+        g.restoreState();
+
+        g.setColour(juce::Colour(0x66000000));
+        g.drawRoundedRectangle(plot, 8.0f, 1.0f);
+    }
+
+    void drawGrid(juce::Graphics& g, juce::Rectangle<float> plot)
+    {
+        g.setColour(juce::Colour(0x14cfe7f0));
+        for (float gain : { TranssamplerAudioProcessor::eqMaxGainDb, 0.0f, TranssamplerAudioProcessor::eqMinGainDb })
+        {
+            const float y = yForGain(plot, gain);
+            g.drawLine(plot.getX(), y, plot.getRight(), y, gain == 0.0f ? 1.1f : 0.6f);
+        }
+
+        const std::array<float, 10> frequencies
+        {
+            31.0f, 63.0f, 125.0f, 250.0f, 500.0f,
+            1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+        };
+
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+        for (float frequency : frequencies)
+        {
+            if (frequency > getMaxFrequency())
+                continue;
+
+            const float x = xForFrequency(plot, frequency);
+            g.setColour(juce::Colour(0x10cfe7f0));
+            g.drawLine(x, plot.getY(), x, plot.getBottom(), 0.6f);
+            g.setColour(juce::Colour(0x70cfe7f0));
+            g.drawText(TranssamplerAudioProcessor::formatFrequency(frequency),
+                juce::Rectangle<int>(static_cast<int>(x - 28.0f), static_cast<int>(plot.getBottom() + 2.0f), 56, 14),
+                juce::Justification::centred);
+        }
+
+        g.setColour(juce::Colour(0x66cfe7f0));
+        g.drawText("+12", juce::Rectangle<int>(static_cast<int>(plot.getX()), static_cast<int>(plot.getY() - 1.0f), 34, 14),
+            juce::Justification::centredLeft);
+        g.drawText("0 dB", juce::Rectangle<int>(static_cast<int>(plot.getX()), static_cast<int>(yForGain(plot, 0.0f) - 8.0f), 42, 16),
+            juce::Justification::centredLeft);
+        g.drawText("-12", juce::Rectangle<int>(static_cast<int>(plot.getX()), static_cast<int>(plot.getBottom() - 13.0f), 34, 14),
+            juce::Justification::centredLeft);
+    }
+
+    void drawResponse(juce::Graphics& g, juce::Rectangle<float> plot)
+    {
+        juce::Path response;
+        juce::Path fill;
+        const int points = 240;
+
+        for (int i = 0; i < points; ++i)
+        {
+            const float normalised = static_cast<float>(i) / static_cast<float>(points - 1);
+            const float frequency = frequencyFromNormalised(normalised);
+            const float x = plot.getX() + plot.getWidth() * normalised;
+            const float y = yForGain(plot, responseDbAt(frequency));
+
+            if (i == 0)
+            {
+                response.startNewSubPath(x, y);
+                fill.startNewSubPath(x, yForGain(plot, 0.0f));
+                fill.lineTo(x, y);
+            }
+            else
+            {
+                response.lineTo(x, y);
+                fill.lineTo(x, y);
+            }
+        }
+
+        fill.lineTo(plot.getRight(), yForGain(plot, 0.0f));
+        fill.closeSubPath();
+
+        juce::ColourGradient fillGradient(juce::Colour(0x402dd8ff), plot.getX(), plot.getY(),
+            juce::Colour(0x34f4b350), plot.getRight(), plot.getY(), false);
+        g.setGradientFill(fillGradient);
+        g.fillPath(fill);
+
+        juce::ColourGradient lineGradient(juce::Colour(0xff2dd8ff), plot.getX(), plot.getY(),
+            juce::Colour(0xfff4b350), plot.getRight(), plot.getY(), false);
+        g.setGradientFill(lineGradient);
+        g.strokePath(response, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved,
+            juce::PathStrokeType::rounded));
+    }
+
+    void drawNodes(juce::Graphics& g, juce::Rectangle<float> plot)
+    {
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+        {
+            if (!isBandEnabled(band))
+                continue;
+
+            const auto point = getBandPoint(band, plot);
+            const float gain = getBandGain(band);
+            const bool active = std::abs(gain) > 0.05f;
+            const bool selected = band == selectedBand || band == hoverBand;
+            const float radius = selected ? 7.5f : 6.0f;
+            const auto colour = gain >= 0.0f ? juce::Colour(0xfff4b350) : juce::Colour(0xff2dd8ff);
+
+            g.setColour(juce::Colour(0xaa000000));
+            g.fillEllipse(point.x - radius - 2.0f, point.y - radius + 2.0f,
+                (radius + 2.0f) * 2.0f, (radius + 2.0f) * 2.0f);
+
+            g.setColour(colour.withAlpha(active || selected ? 0.95f : 0.55f));
+            g.fillEllipse(point.x - radius, point.y - radius, radius * 2.0f, radius * 2.0f);
+
+            g.setColour(juce::Colour(0xffcfe7f0).withAlpha(selected ? 0.95f : 0.45f));
+            g.drawEllipse(point.x - radius - 3.0f, point.y - radius - 3.0f,
+                (radius + 3.0f) * 2.0f, (radius + 3.0f) * 2.0f, selected ? 1.8f : 1.0f);
+
+            if (selected || active)
+            {
+                const auto label = TranssamplerAudioProcessor::formatFrequency(getBandFrequency(band))
+                    + "  " + juce::String(gain, 1) + " dB";
+                auto bubble = juce::Rectangle<float>(point.x - 52.0f,
+                    point.y < plot.getCentreY() ? point.y + 12.0f : point.y - 30.0f, 104.0f, 20.0f);
+                bubble = bubble.getIntersection(plot.expanded(0.0f, 18.0f));
+                g.setColour(juce::Colour(0xd60b1117));
+                g.fillRoundedRectangle(bubble, 5.0f);
+                g.setColour(colour.withAlpha(0.9f));
+                g.drawRoundedRectangle(bubble, 5.0f, 1.0f);
+                g.setColour(juce::Colour(0xffe8f8ff));
+                g.drawText(label, bubble.toNearestInt(), juce::Justification::centred);
+            }
+        }
+    }
+
+    void drawFooter(juce::Graphics& g, juce::Rectangle<float> plot)
+    {
+        juce::ignoreUnused(plot);
+        const auto footer = getLocalBounds().toFloat().removeFromBottom(18.0f).reduced(14.0f, 0.0f);
+        g.setFont(juce::Font(11.0f));
+        g.setColour(juce::Colour(0x96cfe7f0));
+        g.drawText("Drag or scroll points to tune. Right-click empty space to add, right-click a point to delete, double-click to flatten.",
+            footer.toNearestInt(), juce::Justification::centredLeft);
+    }
+
+    void timerCallback() override
+    {
+        processor.getSpectrogramSnapshot(frames, kSpectrogramFrames);
+        repaint();
+    }
+
+    TranssamplerAudioProcessor& processor;
+    std::vector<TranssamplerAudioProcessor::SpectrogramFrame> frames;
+    int hoverBand = -1;
+    int selectedBand = -1;
+    int gestureBand = -1;
 };
 
 class InputRateMarker final : public juce::Component,
@@ -334,7 +1056,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         updateControlMode();
     };
 
-    rateLabel.setText("Input Sample Rate", juce::dontSendNotification);
+    rateLabel.setText("Output Sample Rate", juce::dontSendNotification);
     rateLabel.setJustificationType(juce::Justification::centredLeft);
     rateLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
 
@@ -352,7 +1074,44 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     bufferSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xfff4b350));
     bufferSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xfff0c274));
 
-    mediaPauseToggle.setButtonText("Pause on new track (GSMTC)");
+    outputGainLabel.setText("Volume (dB)", juce::dontSendNotification);
+    outputGainLabel.setJustificationType(juce::Justification::centred);
+    outputGainLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    outputGainSlider.setSliderStyle(juce::Slider::LinearVertical);
+    outputGainSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 72, 20);
+    outputGainSlider.setColour(juce::Slider::thumbColourId, juce::Colour(0xff9cff4f));
+    outputGainSlider.setColour(juce::Slider::trackColourId, juce::Colour(0xff9cff4f));
+
+    eqTitleLabel.setText("Spectral EQ", juce::dontSendNotification);
+    eqTitleLabel.setJustificationType(juce::Justification::centredLeft);
+    eqTitleLabel.setColour(juce::Label::textColourId, juce::Colour(0xffcfe7f0));
+
+    resetEqButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    resetEqButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
+    resetEqButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    resetEqButton.setLookAndFeel(&buttonLookAndFeel);
+    resetEqButton.onClick = [this]
+    {
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+        {
+            const bool enabled = band < TranssamplerAudioProcessor::defaultEqBandCount;
+            if (auto* param = processor.getAPVTS().getParameter(
+                    TranssamplerAudioProcessor::getEqBandEnabledParameterID(band)))
+                param->setValueNotifyingHost(param->convertTo0to1(enabled ? 1.0f : 0.0f));
+
+            if (auto* param = processor.getAPVTS().getParameter(
+                    TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band)))
+                param->setValueNotifyingHost(param->convertTo0to1(
+                    TranssamplerAudioProcessor::getEqBandDefaultFrequency(band)));
+
+            if (auto* param = processor.getAPVTS().getParameter(
+                    TranssamplerAudioProcessor::getEqBandGainParameterID(band)))
+                param->setValueNotifyingHost(param->convertTo0to1(0.0f));
+        }
+    };
+
+    mediaPauseToggle.setButtonText("Pause on new track");
     mediaPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
     mediaPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
     mediaPauseToggle.setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0x882dd8ff));
@@ -361,6 +1120,23 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     bufferPauseToggle.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffcfe7f0));
     bufferPauseToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour(0xff2dd8ff));
     bufferPauseToggle.setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0x882dd8ff));
+
+    if (!processor.supportsMediaSessionControl())
+    {
+        mediaPauseToggle.setButtonText("Pause on new track (unavailable)");
+        bufferPauseToggle.setButtonText("Pause when buffer full (unavailable)");
+        mediaPauseToggle.setEnabled(false);
+        bufferPauseToggle.setEnabled(false);
+    }
+
+    flushBufferButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2b343c));
+    flushBufferButton.setColour(juce::TextButton::textColourOnId, juce::Colour(0xffcfe7f0));
+    flushBufferButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
+    flushBufferButton.setLookAndFeel(&buttonLookAndFeel);
+    flushBufferButton.onClick = [this]
+    {
+        processor.flushBuffer();
+    };
 
     settingsButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1a232d));
     settingsButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcfe7f0));
@@ -439,6 +1215,8 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         processor.getAPVTS(), "targetRate", rateSlider);
     bufferAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "maxBufferSeconds", bufferSlider);
+    outputGainAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        processor.getAPVTS(), "outputGainDb", outputGainSlider);
     inputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getAPVTS(), "inputPitch", inputPitchSlider);
     outputPitchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
@@ -449,6 +1227,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
         processor.getAPVTS(), "bufferPauseEnabled", bufferPauseToggle);
 
     display = std::make_unique<WaveformDisplay>(processor);
+    spectralEqDisplay = std::make_unique<SpectralEqDisplay>(processor);
     rateMarker = std::make_unique<InputRateMarker>(processor, rateSlider);
 
     addAndMakeVisible(modeLabel);
@@ -468,8 +1247,14 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     addAndMakeVisible(detectedOutputPitchLabel);
     addAndMakeVisible(bufferLabel);
     addAndMakeVisible(bufferSlider);
+    addAndMakeVisible(outputGainLabel);
+    addAndMakeVisible(outputGainSlider);
+    addAndMakeVisible(*spectralEqDisplay);
+    addAndMakeVisible(eqTitleLabel);
+    addAndMakeVisible(resetEqButton);
     addAndMakeVisible(mediaPauseToggle);
     addAndMakeVisible(bufferPauseToggle);
+    addAndMakeVisible(flushBufferButton);
     addAndMakeVisible(settingsButton);
     addAndMakeVisible(*display);
     addAndMakeVisible(*rateMarker);
@@ -477,7 +1262,7 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     startTimerHz(10);
     updateControlMode();
 
-    setSize(1100, 420);
+    setSize(1100, 590);
 }
 
 TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor()
@@ -485,6 +1270,8 @@ TranssamplerAudioProcessorEditor::~TranssamplerAudioProcessorEditor()
     resetRateButton.setLookAndFeel(nullptr);
     resetOutputPitchButton.setLookAndFeel(nullptr);
     applyDetectedButton.setLookAndFeel(nullptr);
+    flushBufferButton.setLookAndFeel(nullptr);
+    resetEqButton.setLookAndFeel(nullptr);
 }
 
 void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
@@ -554,7 +1341,9 @@ void TranssamplerAudioProcessorEditor::paint(juce::Graphics& g)
 void TranssamplerAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced(12);
-    auto top = bounds.removeFromTop(showSettings ? 240 : 180);
+    auto dashboard = bounds.removeFromTop(showSettings ? 270 : 210);
+    auto outputGainColumn = dashboard.removeFromRight(88);
+    auto top = dashboard.removeFromTop(showSettings ? 240 : 180);
     auto row = top.removeFromTop(26);
 
     modeLabel.setBounds(row.removeFromLeft(160));
@@ -562,7 +1351,7 @@ void TranssamplerAudioProcessorEditor::resized()
 
     top.removeFromTop(6);
     auto panelRow = top.removeFromTop(120);
-    auto leftGroup = panelRow.removeFromLeft(bounds.getWidth() / 2);
+    auto leftGroup = panelRow.removeFromLeft(panelRow.getWidth() / 2);
     auto rightGroup = panelRow;
 
     samplePanelBounds = leftGroup.toNearestInt();
@@ -616,9 +1405,23 @@ void TranssamplerAudioProcessorEditor::resized()
         bufferPauseToggle.setBounds(row.removeFromLeft(220));
     }
 
-    bounds.removeFromTop(8);
-    auto progressArea = bounds.removeFromTop(18);
+    outputGainLabel.setBounds(outputGainColumn.removeFromTop(20));
+    outputGainSlider.setBounds(outputGainColumn.reduced(8, 2));
+
+    dashboard.removeFromTop(8);
+    auto progressArea = dashboard.removeFromTop(22);
+    flushBufferButton.setBounds(progressArea.removeFromRight(120).reduced(0, 1));
     bufferProgressBounds = progressArea.reduced(8, 6);
+
+    bounds.removeFromTop(6);
+    auto eqArea = bounds.removeFromTop(154);
+    eqPanelBounds = eqArea.toNearestInt();
+    auto eqInner = eqPanelBounds.reduced(10, 8);
+    auto eqHeader = eqInner.removeFromTop(22);
+    resetEqButton.setBounds(eqHeader.removeFromRight(96).reduced(0, 2));
+    eqTitleLabel.setBounds(eqHeader);
+    spectralEqDisplay->setBounds(eqPanelBounds);
+
     bounds.removeFromTop(6);
     display->setBounds(bounds);
 }

@@ -3,6 +3,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <array>
+
 class TranssamplerAudioProcessor;
 
 class TranssamplerAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -17,6 +19,7 @@ public:
 
 private:
     class WaveformDisplay;
+    class SpectralEqDisplay;
     void timerCallback() override;
     void updateControlMode();
 
@@ -26,7 +29,7 @@ private:
     juce::Slider rateSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> rateAttachment;
     juce::Label inputRateLabel;
-    juce::TextButton resetRateButton { "Reset Rate" };
+    juce::TextButton resetRateButton { "Match Input" };
 
     juce::Label modeLabel;
     juce::TextButton sampleModeButton { "Sample Rate" };
@@ -45,15 +48,22 @@ private:
     juce::Label bufferLabel;
     juce::Slider bufferSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> bufferAttachment;
+    juce::Label outputGainLabel;
+    juce::Slider outputGainSlider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputGainAttachment;
+    juce::Label eqTitleLabel;
+    juce::TextButton resetEqButton { "Reset EQ" };
     juce::ToggleButton mediaPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> mediaPauseAttachment;
     juce::ToggleButton bufferPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bufferPauseAttachment;
+    juce::TextButton flushBufferButton { "Flush Buffer" };
     juce::TextButton settingsButton { "Settings" };
     bool showSettings = false;
 
     juce::Rectangle<int> samplePanelBounds;
     juce::Rectangle<int> pitchPanelBounds;
+    juce::Rectangle<int> eqPanelBounds;
     juce::Rectangle<int> bufferProgressBounds;
 
     struct ButtonLookAndFeel final : juce::LookAndFeel_V4
@@ -67,6 +77,7 @@ private:
     ButtonLookAndFeel buttonLookAndFeel;
 
     std::unique_ptr<WaveformDisplay> display;
+    std::unique_ptr<SpectralEqDisplay> spectralEqDisplay;
     std::unique_ptr<class InputRateMarker> rateMarker;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TranssamplerAudioProcessorEditor)

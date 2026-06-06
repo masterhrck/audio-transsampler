@@ -12,7 +12,7 @@ namespace
     constexpr int kTimerHz = 30;
     constexpr float kWindowSeconds = 2.0f;
     constexpr int kSpectrogramFrames = 68;
-    constexpr float kSpectrogramMinHistoryAlpha = 0.36f;
+    constexpr float kSpectrogramMinHistoryAlpha = 0.34f;
     constexpr float kEqQ = 1.41421356f;
 }
 
@@ -403,25 +403,61 @@ private:
 
     static juce::Colour spectralColour(float value)
     {
-        const float v = juce::jlimit(0.0f, 1.0f, value);
+        const float v = std::pow(juce::jlimit(0.0f, 1.0f, value), 0.82f);
         const juce::Colour low(0xff081117);
+        const juce::Colour deep(0xff12344a);
         const juce::Colour cyan(0xff2dd8ff);
+        const juce::Colour mint(0xff74ead0);
         const juce::Colour amber(0xfff4b350);
         const juce::Colour peak(0xfffff3bd);
 
-        if (v < 0.55f)
-            return low.interpolatedWith(cyan, v / 0.55f).withAlpha(0.30f + v * 0.45f);
-        if (v < 0.86f)
-            return cyan.interpolatedWith(amber, (v - 0.55f) / 0.31f).withAlpha(0.70f);
-        return amber.interpolatedWith(peak, (v - 0.86f) / 0.14f).withAlpha(0.88f);
+        if (v < 0.20f)
+            return low.interpolatedWith(deep, smoothStep(v / 0.20f)).withAlpha(0.26f + v * 0.9f);
+        if (v < 0.48f)
+            return deep.interpolatedWith(cyan, smoothStep((v - 0.20f) / 0.28f)).withAlpha(0.58f);
+        if (v < 0.70f)
+            return cyan.interpolatedWith(mint, smoothStep((v - 0.48f) / 0.22f)).withAlpha(0.72f);
+        if (v < 0.88f)
+            return mint.interpolatedWith(amber, smoothStep((v - 0.70f) / 0.18f)).withAlpha(0.82f);
+        return amber.interpolatedWith(peak, smoothStep((v - 0.88f) / 0.12f)).withAlpha(0.92f);
     }
 
-    static float spectralHistoryAlpha(int row, int rows)
+    static float smoothStep(float value)
+    {
+        const float x = juce::jlimit(0.0f, 1.0f, value);
+        return x * x * (3.0f - 2.0f * x);
+    }
+
+    static float spectralHistoryAlpha(float row, int rows)
     {
         const float age = 1.0f - static_cast<float>(row)
             / static_cast<float>(juce::jmax(1, rows - 1));
         return kSpectrogramMinHistoryAlpha
             + (1.0f - kSpectrogramMinHistoryAlpha) * std::pow(juce::jlimit(0.0f, 1.0f, age), 0.72f);
+    }
+
+    static float sampleFrameMagnitude(const TranssamplerAudioProcessor::SpectrogramFrame& frame, float binPosition)
+    {
+        const int lastBin = TranssamplerAudioProcessor::spectrogramBinCount - 1;
+        const float clamped = juce::jlimit(0.0f, static_cast<float>(lastBin), binPosition);
+        const int bin0 = juce::jlimit(0, lastBin, static_cast<int>(std::floor(clamped)));
+        const int bin1 = juce::jmin(lastBin, bin0 + 1);
+        const float blend = clamped - static_cast<float>(bin0);
+        const float a = frame.magnitudes[static_cast<size_t>(bin0)];
+        const float b = frame.magnitudes[static_cast<size_t>(bin1)];
+        return a + (b - a) * blend;
+    }
+
+    float sampleSpectrogramMagnitude(float binPosition, float framePosition, int rows) const
+    {
+        const int row0 = juce::jlimit(0, rows - 1, static_cast<int>(std::floor(framePosition)));
+        const int row1 = juce::jmin(rows - 1, row0 + 1);
+        const float blend = framePosition - static_cast<float>(row0);
+        const auto& newerFrame = frames[static_cast<size_t>(frames.size() - 1 - row0)];
+        const auto& olderFrame = frames[static_cast<size_t>(frames.size() - 1 - row1)];
+        const float newer = sampleFrameMagnitude(newerFrame, binPosition);
+        const float older = sampleFrameMagnitude(olderFrame, binPosition);
+        return newer + (older - newer) * blend;
     }
 
     float getMaxFrequency() const
@@ -746,32 +782,39 @@ private:
         else
         {
             const int rows = juce::jmin(static_cast<int>(frames.size()), kSpectrogramFrames);
-            const float rowHeight = juce::jmax(1.0f, plot.getHeight() / static_cast<float>(rows));
-            const float binWidth = plot.getWidth()
-                / static_cast<float>(TranssamplerAudioProcessor::spectrogramBinCount);
+            const auto imageArea = plot.toNearestInt();
+            const int imageWidth = juce::jmax(1, imageArea.getWidth());
+            const int imageHeight = juce::jmax(1, imageArea.getHeight());
+            juce::Image spectrogramImage(juce::Image::ARGB, imageWidth, imageHeight, true);
+            const float binScale = static_cast<float>(TranssamplerAudioProcessor::spectrogramBinCount - 1)
+                / static_cast<float>(juce::jmax(1, imageWidth - 1));
+            const float frameScale = static_cast<float>(rows - 1)
+                / static_cast<float>(juce::jmax(1, imageHeight - 1));
 
-            for (int row = 0; row < rows; ++row)
+            juce::Image::BitmapData pixels(spectrogramImage, juce::Image::BitmapData::writeOnly);
+            for (int y = 0; y < imageHeight; ++y)
             {
-                const auto& frame = frames[static_cast<size_t>(frames.size() - 1 - row)];
-                const float y = plot.getY() + static_cast<float>(row) * rowHeight;
-                const float historyAlpha = spectralHistoryAlpha(row, rows);
+                const float framePosition = static_cast<float>(y) * frameScale;
+                const float historyAlpha = spectralHistoryAlpha(framePosition, rows);
 
-                for (int bin = 0; bin < TranssamplerAudioProcessor::spectrogramBinCount; ++bin)
+                for (int x = 0; x < imageWidth; ++x)
                 {
-                    const float magnitude = frame.magnitudes[static_cast<size_t>(bin)];
-                    if (magnitude <= 0.01f)
+                    const float magnitude = sampleSpectrogramMagnitude(static_cast<float>(x) * binScale,
+                        framePosition, rows);
+                    if (magnitude <= 0.006f)
                         continue;
 
-                    g.setColour(spectralColour(magnitude).withMultipliedAlpha(historyAlpha));
-                    g.fillRect(plot.getX() + static_cast<float>(bin) * binWidth, y,
-                        juce::jmax(1.0f, binWidth + 0.5f), rowHeight + 0.5f);
+                    pixels.setPixelColour(x, y, spectralColour(magnitude).withMultipliedAlpha(historyAlpha));
                 }
             }
+
+            g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+            g.drawImageAt(spectrogramImage, imageArea.getX(), imageArea.getY());
         }
 
         juce::ColourGradient veil(juce::Colour(0x00000000), plot.getX(), plot.getY(),
-            juce::Colour(0x44000000), plot.getX(), plot.getBottom(), false);
-        veil.addColour(0.55, juce::Colour(0x10000000));
+            juce::Colour(0x22000000), plot.getX(), plot.getBottom(), false);
+        veil.addColour(0.60, juce::Colour(0x08000000));
         g.setGradientFill(veil);
         g.fillRect(plot);
 
@@ -783,11 +826,11 @@ private:
 
     void drawGrid(juce::Graphics& g, juce::Rectangle<float> plot)
     {
-        g.setColour(juce::Colour(0x28cfe7f0));
+        g.setColour(juce::Colour(0x14cfe7f0));
         for (float gain : { TranssamplerAudioProcessor::eqMaxGainDb, 0.0f, TranssamplerAudioProcessor::eqMinGainDb })
         {
             const float y = yForGain(plot, gain);
-            g.drawLine(plot.getX(), y, plot.getRight(), y, gain == 0.0f ? 1.4f : 0.8f);
+            g.drawLine(plot.getX(), y, plot.getRight(), y, gain == 0.0f ? 1.1f : 0.6f);
         }
 
         const std::array<float, 10> frequencies
@@ -803,15 +846,15 @@ private:
                 continue;
 
             const float x = xForFrequency(plot, frequency);
-            g.setColour(juce::Colour(0x24cfe7f0));
-            g.drawLine(x, plot.getY(), x, plot.getBottom(), 0.8f);
-            g.setColour(juce::Colour(0x88cfe7f0));
+            g.setColour(juce::Colour(0x10cfe7f0));
+            g.drawLine(x, plot.getY(), x, plot.getBottom(), 0.6f);
+            g.setColour(juce::Colour(0x70cfe7f0));
             g.drawText(TranssamplerAudioProcessor::formatFrequency(frequency),
                 juce::Rectangle<int>(static_cast<int>(x - 28.0f), static_cast<int>(plot.getBottom() + 2.0f), 56, 14),
                 juce::Justification::centred);
         }
 
-        g.setColour(juce::Colour(0x88cfe7f0));
+        g.setColour(juce::Colour(0x66cfe7f0));
         g.drawText("+12", juce::Rectangle<int>(static_cast<int>(plot.getX()), static_cast<int>(plot.getY() - 1.0f), 34, 14),
             juce::Justification::centredLeft);
         g.drawText("0 dB", juce::Rectangle<int>(static_cast<int>(plot.getX()), static_cast<int>(yForGain(plot, 0.0f) - 8.0f), 42, 16),

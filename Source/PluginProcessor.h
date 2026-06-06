@@ -64,7 +64,7 @@ public:
         float max = 0.0f;
     };
 
-    static constexpr int spectrogramBinCount = 160;
+    static constexpr int spectrogramBinCount = 512;
     struct SpectrogramFrame
     {
         std::array<float, spectrogramBinCount> magnitudes{};
@@ -240,8 +240,8 @@ private:
     std::vector<float> outputPitchFftData;
     int outputPitchFifoIndex = 0;
 
-    juce::dsp::FFT spectrogramFft { 11 };
-    juce::dsp::WindowingFunction<float> spectrogramWindow { 1 << 11, juce::dsp::WindowingFunction<float>::hann };
+    juce::dsp::FFT spectrogramFft { 12 };
+    juce::dsp::WindowingFunction<float> spectrogramWindow { 1 << 12, juce::dsp::WindowingFunction<float>::hann };
     std::vector<float> spectrogramFifo;
     std::vector<float> spectrogramFftData;
     std::array<float, spectrogramBinCount> smoothedSpectrogramBins{};

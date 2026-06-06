@@ -1144,7 +1144,7 @@ void TranssamplerAudioProcessor::pushSpectrogramSamples(const juce::AudioBuffer<
     int numChannels, int numSamples)
 {
     const int fftSize = spectrogramFft.getSize();
-    const int hopSize = juce::jmax(1, fftSize / 2);
+    const int hopSize = juce::jmax(1, fftSize / 6);
     if (fftSize <= 0 || spectrogramFifo.size() < static_cast<size_t>(fftSize)
         || spectrogramFftData.size() < static_cast<size_t>(fftSize * 2)
         || currentSampleRate <= 0.0 || numChannels <= 0)
@@ -1175,6 +1175,7 @@ void TranssamplerAudioProcessor::pushSpectrogramSamples(const juce::AudioBuffer<
         const float minLog = std::log(eqMinFrequencyHz);
         const float maxLog = std::log(juce::jmax(eqMinFrequencyHz + 1.0f, maxFrequency));
         const int maxBin = juce::jmax(1, fftSize / 2 - 1);
+        std::array<float, spectrogramBinCount> rawMagnitudes{};
 
         for (int bin = 0; bin < spectrogramBinCount; ++bin)
         {
@@ -1189,18 +1190,30 @@ void TranssamplerAudioProcessor::pushSpectrogramSamples(const juce::AudioBuffer<
                 static_cast<int>(std::ceil(endFrequency * static_cast<float>(fftSize)
                     / static_cast<float>(currentSampleRate))));
 
-            float maxMagnitude = 0.0f;
+            float powerSum = 0.0f;
+            int powerCount = 0;
             for (int fftBin = startBin; fftBin <= endBin; ++fftBin)
             {
                 const float real = spectrogramFftData[static_cast<size_t>(fftBin * 2)];
                 const float imag = spectrogramFftData[static_cast<size_t>(fftBin * 2 + 1)];
-                maxMagnitude = juce::jmax(maxMagnitude, std::sqrt(real * real + imag * imag));
+                powerSum += real * real + imag * imag;
+                ++powerCount;
             }
 
-            const float db = juce::Decibels::gainToDecibels(maxMagnitude / static_cast<float>(fftSize), -100.0f);
+            const float magnitude = std::sqrt(powerSum / static_cast<float>(juce::jmax(1, powerCount)));
+            const float db = juce::Decibels::gainToDecibels(magnitude / static_cast<float>(fftSize), -100.0f);
             const float normalised = juce::jlimit(0.0f, 1.0f, (db + 90.0f) / 72.0f);
+            rawMagnitudes[static_cast<size_t>(bin)] = normalised;
+        }
+
+        for (int bin = 0; bin < spectrogramBinCount; ++bin)
+        {
+            const float left = rawMagnitudes[static_cast<size_t>(juce::jmax(0, bin - 1))];
+            const float centre = rawMagnitudes[static_cast<size_t>(bin)];
+            const float right = rawMagnitudes[static_cast<size_t>(juce::jmin(spectrogramBinCount - 1, bin + 1))];
+            const float spatiallySmoothed = centre * 0.62f + (left + right) * 0.19f;
             auto& smoothed = smoothedSpectrogramBins[static_cast<size_t>(bin)];
-            smoothed = smoothed * 0.55f + normalised * 0.45f;
+            smoothed = smoothed * 0.35f + spatiallySmoothed * 0.65f;
             frame.magnitudes[static_cast<size_t>(bin)] = smoothed;
         }
 

@@ -21,27 +21,43 @@ namespace
     constexpr int kMinCapacitySamples = 2;
     constexpr float kMinTargetRate = 8000.0f;
     constexpr float kMaxTargetRate = 384000.0f;
-    constexpr int kStateSchemaVersion = 3;
+    constexpr int kStateSchemaVersion = 4;
     constexpr float kEqQ = 1.41421356f;
-    constexpr std::array<float, TranssamplerAudioProcessor::eqBandCount> kEqBandFrequencies
+    constexpr std::array<float, TranssamplerAudioProcessor::defaultEqBandCount> kEqBandFrequencies
     {
         31.0f, 63.0f, 125.0f, 250.0f, 500.0f,
         1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
     };
-    constexpr std::array<const char*, TranssamplerAudioProcessor::eqBandCount> kEqBandLabels
+    constexpr std::array<const char*, TranssamplerAudioProcessor::defaultEqBandCount> kEqBandLabels
     {
         "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"
     };
     constexpr std::array<const char*, TranssamplerAudioProcessor::eqBandCount> kEqBandGainParameterIDs
     {
         "eq31HzGainDb", "eq63HzGainDb", "eq125HzGainDb", "eq250HzGainDb", "eq500HzGainDb",
-        "eq1kHzGainDb", "eq2kHzGainDb", "eq4kHzGainDb", "eq8kHzGainDb", "eq16kHzGainDb"
+        "eq1kHzGainDb", "eq2kHzGainDb", "eq4kHzGainDb", "eq8kHzGainDb", "eq16kHzGainDb",
+        "eqBand11GainDb", "eqBand12GainDb", "eqBand13GainDb", "eqBand14GainDb",
+        "eqBand15GainDb", "eqBand16GainDb", "eqBand17GainDb", "eqBand18GainDb",
+        "eqBand19GainDb", "eqBand20GainDb", "eqBand21GainDb", "eqBand22GainDb",
+        "eqBand23GainDb", "eqBand24GainDb"
     };
     constexpr std::array<const char*, TranssamplerAudioProcessor::eqBandCount> kEqBandFrequencyParameterIDs
     {
         "eqBand1FrequencyHz", "eqBand2FrequencyHz", "eqBand3FrequencyHz", "eqBand4FrequencyHz",
         "eqBand5FrequencyHz", "eqBand6FrequencyHz", "eqBand7FrequencyHz", "eqBand8FrequencyHz",
-        "eqBand9FrequencyHz", "eqBand10FrequencyHz"
+        "eqBand9FrequencyHz", "eqBand10FrequencyHz", "eqBand11FrequencyHz", "eqBand12FrequencyHz",
+        "eqBand13FrequencyHz", "eqBand14FrequencyHz", "eqBand15FrequencyHz", "eqBand16FrequencyHz",
+        "eqBand17FrequencyHz", "eqBand18FrequencyHz", "eqBand19FrequencyHz", "eqBand20FrequencyHz",
+        "eqBand21FrequencyHz", "eqBand22FrequencyHz", "eqBand23FrequencyHz", "eqBand24FrequencyHz"
+    };
+    constexpr std::array<const char*, TranssamplerAudioProcessor::eqBandCount> kEqBandEnabledParameterIDs
+    {
+        "eqBand1Enabled", "eqBand2Enabled", "eqBand3Enabled", "eqBand4Enabled",
+        "eqBand5Enabled", "eqBand6Enabled", "eqBand7Enabled", "eqBand8Enabled",
+        "eqBand9Enabled", "eqBand10Enabled", "eqBand11Enabled", "eqBand12Enabled",
+        "eqBand13Enabled", "eqBand14Enabled", "eqBand15Enabled", "eqBand16Enabled",
+        "eqBand17Enabled", "eqBand18Enabled", "eqBand19Enabled", "eqBand20Enabled",
+        "eqBand21Enabled", "eqBand22Enabled", "eqBand23Enabled", "eqBand24Enabled"
     };
 }
 
@@ -222,6 +238,7 @@ TranssamplerAudioProcessor::TranssamplerAudioProcessor()
     {
         apvts.addParameterListener(getEqBandGainParameterID(band), this);
         apvts.addParameterListener(getEqBandFrequencyParameterID(band), this);
+        apvts.addParameterListener(getEqBandEnabledParameterID(band), this);
     }
 
 #if JUCE_WINDOWS || JUCE_MAC
@@ -252,6 +269,7 @@ TranssamplerAudioProcessor::~TranssamplerAudioProcessor()
     {
         apvts.removeParameterListener(getEqBandGainParameterID(band), this);
         apvts.removeParameterListener(getEqBandFrequencyParameterID(band), this);
+        apvts.removeParameterListener(getEqBandEnabledParameterID(band), this);
     }
 
 #if JUCE_WINDOWS || JUCE_MAC
@@ -692,7 +710,7 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         }
 
         for (int ch = 0; ch < numChannels; ++ch)
-            outputs[ch][sample] = ring.readInterpolated(ch, readPos, remaining) * outputGain;
+            outputs[ch][sample] = ring.readInterpolated(ch, readPos, remaining);
 
         readPos += ratio;
         remaining -= ratio;
@@ -700,6 +718,9 @@ void TranssamplerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     processEq(buffer, numChannels, numSamples);
     pushSpectrogramSamples(buffer, numChannels, numSamples);
+
+    if (std::abs(outputGain - 1.0f) > 0.000001f)
+        buffer.applyGain(outputGain);
 
     float outMin = std::numeric_limits<float>::max();
     float outMax = std::numeric_limits<float>::lowest();
@@ -981,13 +1002,23 @@ void TranssamplerAudioProcessor::flushBuffer() noexcept
 float TranssamplerAudioProcessor::getEqBandDefaultFrequency(int band) noexcept
 {
     const int index = juce::jlimit(0, eqBandCount - 1, band);
-    return kEqBandFrequencies[static_cast<size_t>(index)];
+    if (index < defaultEqBandCount)
+        return kEqBandFrequencies[static_cast<size_t>(index)];
+
+    const float normalised = static_cast<float>(index)
+        / static_cast<float>(juce::jmax(1, eqBandCount - 1));
+    const float minLog = std::log(eqMinFrequencyHz);
+    const float maxLog = std::log(eqMaxFrequencyHz);
+    return std::exp(minLog + (maxLog - minLog) * normalised);
 }
 
 juce::String TranssamplerAudioProcessor::getEqBandDefaultLabel(int band)
 {
     const int index = juce::jlimit(0, eqBandCount - 1, band);
-    return kEqBandLabels[static_cast<size_t>(index)];
+    if (index < defaultEqBandCount)
+        return kEqBandLabels[static_cast<size_t>(index)];
+
+    return formatFrequency(getEqBandDefaultFrequency(index));
 }
 
 juce::String TranssamplerAudioProcessor::getEqBandGainParameterID(int band)
@@ -1000,6 +1031,12 @@ juce::String TranssamplerAudioProcessor::getEqBandFrequencyParameterID(int band)
 {
     const int index = juce::jlimit(0, eqBandCount - 1, band);
     return kEqBandFrequencyParameterIDs[static_cast<size_t>(index)];
+}
+
+juce::String TranssamplerAudioProcessor::getEqBandEnabledParameterID(int band)
+{
+    const int index = juce::jlimit(0, eqBandCount - 1, band);
+    return kEqBandEnabledParameterIDs[static_cast<size_t>(index)];
 }
 
 juce::String TranssamplerAudioProcessor::formatFrequency(float frequencyHz)
@@ -1041,9 +1078,14 @@ void TranssamplerAudioProcessor::updateEqFilters()
 
     for (int band = 0; band < eqBandCount; ++band)
     {
+        bool enabled = band < defaultEqBandCount;
+        if (auto* value = apvts.getRawParameterValue(getEqBandEnabledParameterID(band)))
+            enabled = value->load() > 0.5f;
+
         float gainDb = 0.0f;
-        if (auto* value = apvts.getRawParameterValue(getEqBandGainParameterID(band)))
-            gainDb = value->load();
+        if (enabled)
+            if (auto* value = apvts.getRawParameterValue(getEqBandGainParameterID(band)))
+                gainDb = value->load();
 
         float frequencyHz = getEqBandDefaultFrequency(band);
         if (auto* value = apvts.getRawParameterValue(getEqBandFrequencyParameterID(band)))
@@ -1057,7 +1099,7 @@ void TranssamplerAudioProcessor::updateEqFilters()
         gainDb = juce::jlimit(eqMinGainDb, eqMaxGainDb, gainDb);
         const float nyquist = static_cast<float>(currentSampleRate * 0.5);
         frequencyHz = juce::jlimit(eqMinFrequencyHz, juce::jmin(eqMaxFrequencyHz, nyquist * 0.9f), frequencyHz);
-        nextEqActive = nextEqActive || std::abs(gainDb) > 0.001f;
+        nextEqActive = nextEqActive || (enabled && std::abs(gainDb) > 0.001f);
 
         const auto index = static_cast<size_t>(band);
         if (sampleRateChanged
@@ -1102,6 +1144,7 @@ void TranssamplerAudioProcessor::pushSpectrogramSamples(const juce::AudioBuffer<
     int numChannels, int numSamples)
 {
     const int fftSize = spectrogramFft.getSize();
+    const int hopSize = juce::jmax(1, fftSize / 2);
     if (fftSize <= 0 || spectrogramFifo.size() < static_cast<size_t>(fftSize)
         || spectrogramFftData.size() < static_cast<size_t>(fftSize * 2)
         || currentSampleRate <= 0.0 || numChannels <= 0)
@@ -1162,7 +1205,9 @@ void TranssamplerAudioProcessor::pushSpectrogramSamples(const juce::AudioBuffer<
         }
 
         spectrogramHistory.push(frame);
-        spectrogramFifoIndex = 0;
+        std::move(spectrogramFifo.begin() + hopSize, spectrogramFifo.begin() + fftSize,
+            spectrogramFifo.begin());
+        spectrogramFifoIndex = fftSize - hopSize;
     }
 }
 
@@ -1391,6 +1436,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout TranssamplerAudioProcessor::
     for (int band = 0; band < eqBandCount; ++band)
     {
         const juce::String bandName = "EQ " + juce::String(band + 1);
+        layout.add(std::make_unique<juce::AudioParameterBool>(
+            getEqBandEnabledParameterID(band),
+            bandName + " Enabled",
+            band < defaultEqBandCount));
+
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             getEqBandFrequencyParameterID(band),
             bandName + " Frequency",

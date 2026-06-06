@@ -11,7 +11,7 @@ namespace
     constexpr int kBufferPoints = 256;
     constexpr int kTimerHz = 30;
     constexpr float kWindowSeconds = 2.0f;
-    constexpr int kSpectrogramFrames = 120;
+    constexpr int kSpectrogramFrames = 92;
     constexpr float kEqQ = 1.41421356f;
 }
 
@@ -315,9 +315,24 @@ public:
         if (!getPlotBounds().contains(event.position))
             return;
 
+        if (event.mods.isPopupMenu())
+        {
+            const int band = findClosestBand(event.position, 28.0f);
+            if (band >= 0)
+                deleteBand(band);
+            else
+                addBandAt(event.position);
+
+            repaint();
+            return;
+        }
+
         selectedBand = findClosestBand(event.position, 28.0f);
         if (selectedBand < 0)
             selectedBand = findClosestBandByFrequency(event.position.x);
+
+        if (selectedBand < 0)
+            return;
 
         beginGesture(selectedBand);
         updateBandFromPoint(selectedBand, event.position);
@@ -342,6 +357,9 @@ public:
 
     void mouseDoubleClick(const juce::MouseEvent& event) override
     {
+        if (event.mods.isPopupMenu())
+            return;
+
         const int band = findClosestBand(event.position, 32.0f);
         if (band >= 0)
         {
@@ -425,6 +443,17 @@ private:
                 * (TranssamplerAudioProcessor::eqMaxGainDb - TranssamplerAudioProcessor::eqMinGainDb);
     }
 
+    bool isBandEnabled(int band) const
+    {
+        if (auto* value = processor.getAPVTS().getRawParameterValue(
+                TranssamplerAudioProcessor::getEqBandEnabledParameterID(band)))
+        {
+            return value->load() > 0.5f;
+        }
+
+        return band < TranssamplerAudioProcessor::defaultEqBandCount;
+    }
+
     float getBandFrequency(int band) const
     {
         if (auto* value = processor.getAPVTS().getRawParameterValue(
@@ -447,6 +476,15 @@ private:
         return 0.0f;
     }
 
+    int getFirstInactiveBand() const
+    {
+        for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+            if (!isBandEnabled(band))
+                return band;
+
+        return -1;
+    }
+
     juce::Point<float> getBandPoint(int band, juce::Rectangle<float> plot) const
     {
         return
@@ -464,6 +502,9 @@ private:
 
         for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
         {
+            if (!isBandEnabled(band))
+                continue;
+
             const auto bandPoint = getBandPoint(band, plot);
             const float distance = bandPoint.getDistanceFrom(point);
             if (distance < closestDistance)
@@ -479,11 +520,14 @@ private:
     int findClosestBandByFrequency(float x) const
     {
         const auto plot = getPlotBounds();
-        int closest = 0;
+        int closest = -1;
         float closestDistance = std::numeric_limits<float>::max();
 
         for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
         {
+            if (!isBandEnabled(band))
+                continue;
+
             const float distance = std::abs(xForFrequency(plot, getBandFrequency(band)) - x);
             if (distance < closestDistance)
             {
@@ -499,6 +543,36 @@ private:
     {
         if (auto* param = processor.getAPVTS().getParameter(parameterID))
             param->setValueNotifyingHost(param->convertTo0to1(value));
+    }
+
+    void deleteBand(int band)
+    {
+        endGesture();
+        setParameter(TranssamplerAudioProcessor::getEqBandGainParameterID(band), 0.0f);
+        setParameter(TranssamplerAudioProcessor::getEqBandEnabledParameterID(band), 0.0f);
+        if (hoverBand == band)
+            hoverBand = -1;
+        if (selectedBand == band)
+            selectedBand = -1;
+    }
+
+    void addBandAt(juce::Point<float> point)
+    {
+        const int band = getFirstInactiveBand();
+        if (band < 0)
+            return;
+
+        const auto plot = getPlotBounds();
+        const float frequencyHz = juce::jlimit(TranssamplerAudioProcessor::eqMinFrequencyHz,
+            getMaxFrequency(), frequencyForX(plot, point.x));
+        const float gainDb = juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
+            TranssamplerAudioProcessor::eqMaxGainDb, gainForY(plot, point.y));
+
+        setParameter(TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band), frequencyHz);
+        setParameter(TranssamplerAudioProcessor::getEqBandGainParameterID(band), gainDb);
+        setParameter(TranssamplerAudioProcessor::getEqBandEnabledParameterID(band), 1.0f);
+        selectedBand = band;
+        hoverBand = band;
     }
 
     void beginGesture(int band)
@@ -581,7 +655,12 @@ private:
     {
         float response = 0.0f;
         for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
+        {
+            if (!isBandEnabled(band))
+                continue;
+
             response += bandResponseDb(frequencyHz, getBandFrequency(band), getBandGain(band));
+        }
 
         return juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
             TranssamplerAudioProcessor::eqMaxGainDb, response);
@@ -726,6 +805,9 @@ private:
 
         for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
         {
+            if (!isBandEnabled(band))
+                continue;
+
             const auto point = getBandPoint(band, plot);
             const float gain = getBandGain(band);
             const bool active = std::abs(gain) > 0.05f;
@@ -767,7 +849,7 @@ private:
         const auto footer = getLocalBounds().toFloat().removeFromBottom(18.0f).reduced(14.0f, 0.0f);
         g.setFont(juce::Font(11.0f));
         g.setColour(juce::Colour(0x96cfe7f0));
-        g.drawText("Drag points: left/right sets frequency, up/down sets gain. Double-click a point to flatten it.",
+        g.drawText("Drag points to tune. Right-click empty space to add, right-click a point to delete, double-click to flatten.",
             footer.toNearestInt(), juce::Justification::centredLeft);
     }
 
@@ -908,11 +990,19 @@ TranssamplerAudioProcessorEditor::TranssamplerAudioProcessorEditor(TranssamplerA
     {
         for (int band = 0; band < TranssamplerAudioProcessor::eqBandCount; ++band)
         {
+            const bool enabled = band < TranssamplerAudioProcessor::defaultEqBandCount;
+            if (auto* param = processor.getAPVTS().getParameter(
+                    TranssamplerAudioProcessor::getEqBandEnabledParameterID(band)))
+                param->setValueNotifyingHost(param->convertTo0to1(enabled ? 1.0f : 0.0f));
+
+            if (auto* param = processor.getAPVTS().getParameter(
+                    TranssamplerAudioProcessor::getEqBandFrequencyParameterID(band)))
+                param->setValueNotifyingHost(param->convertTo0to1(
+                    TranssamplerAudioProcessor::getEqBandDefaultFrequency(band)));
+
             if (auto* param = processor.getAPVTS().getParameter(
                     TranssamplerAudioProcessor::getEqBandGainParameterID(band)))
-            {
                 param->setValueNotifyingHost(param->convertTo0to1(0.0f));
-            }
         }
     };
 
@@ -1223,7 +1313,7 @@ void TranssamplerAudioProcessorEditor::resized()
     eqPanelBounds = eqArea.toNearestInt();
     auto eqInner = eqPanelBounds.reduced(10, 8);
     auto eqHeader = eqInner.removeFromTop(22);
-    resetEqButton.setBounds(eqHeader.removeFromRight(70).reduced(0, 2));
+    resetEqButton.setBounds(eqHeader.removeFromRight(96).reduced(0, 2));
     eqTitleLabel.setBounds(eqHeader);
     spectralEqDisplay->setBounds(eqPanelBounds);
 

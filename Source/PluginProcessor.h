@@ -64,7 +64,7 @@ public:
         float max = 0.0f;
     };
 
-    static constexpr int spectrogramBinCount = 96;
+    static constexpr int spectrogramBinCount = 160;
     struct SpectrogramFrame
     {
         std::array<float, spectrogramBinCount> magnitudes{};
@@ -79,7 +79,8 @@ public:
     double getCurrentSampleRate() const noexcept { return snapshotSampleRate.load(std::memory_order_acquire); }
     float getDetectedInputPitch() const noexcept { return detectedInputPitch.load(std::memory_order_acquire); }
     float getDetectedOutputPitch() const noexcept { return detectedOutputPitch.load(std::memory_order_acquire); }
-    static constexpr int eqBandCount = 10;
+    static constexpr int eqBandCount = 24;
+    static constexpr int defaultEqBandCount = 10;
     static constexpr float eqMinFrequencyHz = 20.0f;
     static constexpr float eqMaxFrequencyHz = 20000.0f;
     static constexpr float eqMinGainDb = -12.0f;
@@ -88,6 +89,7 @@ public:
     static juce::String getEqBandDefaultLabel(int band);
     static juce::String getEqBandGainParameterID(int band);
     static juce::String getEqBandFrequencyParameterID(int band);
+    static juce::String getEqBandEnabledParameterID(int band);
     static juce::String getEqBandParameterID(int band) { return getEqBandGainParameterID(band); }
     static juce::String formatFrequency(float frequencyHz);
     static constexpr bool supportsMediaSessionControl() noexcept
@@ -238,8 +240,8 @@ private:
     std::vector<float> outputPitchFftData;
     int outputPitchFifoIndex = 0;
 
-    juce::dsp::FFT spectrogramFft { 10 };
-    juce::dsp::WindowingFunction<float> spectrogramWindow { 1 << 10, juce::dsp::WindowingFunction<float>::hann };
+    juce::dsp::FFT spectrogramFft { 11 };
+    juce::dsp::WindowingFunction<float> spectrogramWindow { 1 << 11, juce::dsp::WindowingFunction<float>::hann };
     std::vector<float> spectrogramFifo;
     std::vector<float> spectrogramFftData;
     std::array<float, spectrogramBinCount> smoothedSpectrogramBins{};

@@ -85,7 +85,7 @@ This sets `ASIO_SDK_PATH` for CMake and enables ASIO in JUCE. macOS uses CoreAud
    - Pause on new track
    - Pause when buffer full
 
-The dashboard's right-side **Volume (dB)** slider adjusts post-buffer output volume. Use **Flush Buffer** to discard buffered audio immediately. The **Spectral EQ** panel shows a live top-to-bottom spectrogram behind draggable EQ points. Drag a point left/right to set its frequency and up/down to set gain, double-click a point to flatten it, or use **Flat** to reset all EQ gains to 0 dB.
+The dashboard's right-side **Volume (dB)** slider adjusts post-buffer output volume. Use **Flush Buffer** to discard buffered audio immediately. The **Spectral EQ** panel shows a live top-to-bottom pre-fader spectrogram behind draggable EQ points. Drag a point left/right to set its frequency and up/down to set gain, right-click empty space to add a point, right-click a point to delete it, or double-click a point to flatten it. **Reset EQ** restores the default 10 points at their home frequencies with all gains at 0 dB.
 
 ## Route macOS audio through the standalone app
 

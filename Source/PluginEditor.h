@@ -52,7 +52,7 @@ private:
     juce::Slider outputGainSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputGainAttachment;
     juce::Label eqTitleLabel;
-    juce::TextButton resetEqButton { "Flat" };
+    juce::TextButton resetEqButton { "Reset EQ" };
     juce::ToggleButton mediaPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> mediaPauseAttachment;
     juce::ToggleButton bufferPauseToggle;

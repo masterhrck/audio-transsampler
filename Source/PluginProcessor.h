@@ -240,8 +240,10 @@ private:
     std::vector<float> outputPitchFftData;
     int outputPitchFifoIndex = 0;
 
-    juce::dsp::FFT spectrogramFft { 12 };
-    juce::dsp::WindowingFunction<float> spectrogramWindow { 1 << 12, juce::dsp::WindowingFunction<float>::hann };
+    static constexpr int spectrogramFftOrder = 12;
+    static constexpr int spectrogramFftSize = 1 << spectrogramFftOrder;
+    juce::dsp::FFT spectrogramFft { spectrogramFftOrder };
+    juce::dsp::WindowingFunction<float> spectrogramWindow { spectrogramFftSize, juce::dsp::WindowingFunction<float>::hann };
     std::vector<float> spectrogramFifo;
     std::vector<float> spectrogramFftData;
     std::array<float, spectrogramBinCount> smoothedSpectrogramBins{};

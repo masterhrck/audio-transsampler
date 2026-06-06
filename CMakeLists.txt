@@ -45,6 +45,14 @@ target_sources(Transsampler PRIVATE
     Source/PluginEditor.cpp
 )
 
+target_sources(Transsampler_Standalone PRIVATE
+    Source/StandaloneEntryPoint.cpp
+)
+
+target_compile_definitions(Transsampler_Standalone PRIVATE
+    JUCE_USE_CUSTOM_PLUGIN_STANDALONE_ENTRYPOINT=1
+)
+
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     target_sources(Transsampler PRIVATE
         Source/MacMediaSessionWatcher.mm

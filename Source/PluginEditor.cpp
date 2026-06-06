@@ -348,6 +348,28 @@ public:
         repaint();
     }
 
+    void mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel) override
+    {
+        if (!getPlotBounds().contains(event.position))
+            return;
+
+        const int band = findWheelTargetBand(event.position);
+        if (band < 0)
+            return;
+
+        const float fineScale = event.mods.isShiftDown() ? 0.25f : 1.0f;
+        const float coarseScale = event.mods.isCommandDown() || event.mods.isCtrlDown() ? 2.0f : 1.0f;
+        const float scrollDelta = wheel.deltaY * (wheel.isReversed ? -1.0f : 1.0f);
+        const float deltaDb = scrollDelta * 6.0f * fineScale * coarseScale;
+        if (std::abs(deltaDb) < 0.01f)
+            return;
+
+        nudgeBandGain(band, deltaDb);
+        selectedBand = band;
+        hoverBand = band;
+        repaint();
+    }
+
     void mouseUp(const juce::MouseEvent&) override
     {
         endGesture();
@@ -539,10 +561,41 @@ private:
         return closest;
     }
 
+    int findWheelTargetBand(juce::Point<float> point) const
+    {
+        if (hoverBand >= 0 && isBandEnabled(hoverBand))
+            return hoverBand;
+
+        const int nearestPoint = findClosestBand(point, 32.0f);
+        if (nearestPoint >= 0)
+            return nearestPoint;
+
+        if (selectedBand >= 0 && isBandEnabled(selectedBand))
+            return selectedBand;
+
+        return findClosestBandByFrequency(point.x);
+    }
+
     void setParameter(const juce::String& parameterID, float value)
     {
         if (auto* param = processor.getAPVTS().getParameter(parameterID))
             param->setValueNotifyingHost(param->convertTo0to1(value));
+    }
+
+    void nudgeBandGain(int band, float deltaDb)
+    {
+        if (!isBandEnabled(band))
+            return;
+
+        if (auto* param = processor.getAPVTS().getParameter(
+                TranssamplerAudioProcessor::getEqBandGainParameterID(band)))
+        {
+            const float nextGain = juce::jlimit(TranssamplerAudioProcessor::eqMinGainDb,
+                TranssamplerAudioProcessor::eqMaxGainDb, getBandGain(band) + deltaDb);
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->convertTo0to1(nextGain));
+            param->endChangeGesture();
+        }
     }
 
     void deleteBand(int band)
@@ -849,7 +902,7 @@ private:
         const auto footer = getLocalBounds().toFloat().removeFromBottom(18.0f).reduced(14.0f, 0.0f);
         g.setFont(juce::Font(11.0f));
         g.setColour(juce::Colour(0x96cfe7f0));
-        g.drawText("Drag points to tune. Right-click empty space to add, right-click a point to delete, double-click to flatten.",
+        g.drawText("Drag or scroll points to tune. Right-click empty space to add, right-click a point to delete, double-click to flatten.",
             footer.toNearestInt(), juce::Justification::centredLeft);
     }
 

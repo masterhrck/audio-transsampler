@@ -64,8 +64,15 @@ public:
         float max = 0.0f;
     };
 
+    static constexpr int spectrogramBinCount = 96;
+    struct SpectrogramFrame
+    {
+        std::array<float, spectrogramBinCount> magnitudes{};
+    };
+
     void getVisualizationSnapshot(std::vector<VisPoint>& dest, int maxPoints) const;
     void getBufferSnapshot(std::vector<BufferPoint>& dest, int maxPoints) const;
+    void getSpectrogramSnapshot(std::vector<SpectrogramFrame>& dest, int maxFrames) const;
     void flushBuffer() noexcept;
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     int getMaxBufferSeconds() const noexcept { return maxBufferSeconds; }
@@ -73,9 +80,16 @@ public:
     float getDetectedInputPitch() const noexcept { return detectedInputPitch.load(std::memory_order_acquire); }
     float getDetectedOutputPitch() const noexcept { return detectedOutputPitch.load(std::memory_order_acquire); }
     static constexpr int eqBandCount = 10;
-    static float getEqBandFrequency(int band) noexcept;
-    static juce::String getEqBandLabel(int band);
-    static juce::String getEqBandParameterID(int band);
+    static constexpr float eqMinFrequencyHz = 20.0f;
+    static constexpr float eqMaxFrequencyHz = 20000.0f;
+    static constexpr float eqMinGainDb = -12.0f;
+    static constexpr float eqMaxGainDb = 12.0f;
+    static float getEqBandDefaultFrequency(int band) noexcept;
+    static juce::String getEqBandDefaultLabel(int band);
+    static juce::String getEqBandGainParameterID(int band);
+    static juce::String getEqBandFrequencyParameterID(int band);
+    static juce::String getEqBandParameterID(int band) { return getEqBandGainParameterID(band); }
+    static juce::String formatFrequency(float frequencyHz);
     static constexpr bool supportsMediaSessionControl() noexcept
     {
        #if JUCE_WINDOWS || JUCE_MAC
@@ -103,6 +117,7 @@ private:
     void resetEqFilters() noexcept;
     void updateEqFilters();
     void processEq(juce::AudioBuffer<float>& buffer, int numChannels, int numSamples);
+    void pushSpectrogramSamples(const juce::AudioBuffer<float>& buffer, int numChannels, int numSamples);
 
     struct RingBuffer
     {
@@ -133,6 +148,16 @@ private:
         int getWriteCounter() const noexcept;
     };
 
+    struct SpectrogramHistory
+    {
+        static constexpr int capacity = 160;
+        std::array<SpectrogramFrame, capacity> frames{};
+        std::atomic<int> writeCounter{ 0 };
+
+        void push(const SpectrogramFrame& frame) noexcept;
+        int getWriteCounter() const noexcept;
+    };
+
     struct EqBand
     {
         struct ChannelState
@@ -158,8 +183,10 @@ private:
     juce::File configFile;
     RingBuffer ring;
     VisualHistory history;
+    SpectrogramHistory spectrogramHistory;
     std::array<EqBand, eqBandCount> eqBands;
     std::array<float, eqBandCount> lastEqGainsDb{};
+    std::array<float, eqBandCount> lastEqFrequenciesHz{};
     juce::AudioBuffer<float> inputScratch;
 
     std::atomic<int64_t> snapshotTotalWritten{ 0 };
@@ -210,6 +237,13 @@ private:
     std::vector<float> outputPitchFifo;
     std::vector<float> outputPitchFftData;
     int outputPitchFifoIndex = 0;
+
+    juce::dsp::FFT spectrogramFft { 10 };
+    juce::dsp::WindowingFunction<float> spectrogramWindow { 1 << 10, juce::dsp::WindowingFunction<float>::hann };
+    std::vector<float> spectrogramFifo;
+    std::vector<float> spectrogramFftData;
+    std::array<float, spectrogramBinCount> smoothedSpectrogramBins{};
+    int spectrogramFifoIndex = 0;
 
     double currentSampleRate = 44100.0;
     int maxBufferSeconds = 30;

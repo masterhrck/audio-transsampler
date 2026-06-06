@@ -8,7 +8,7 @@ Audio Transsampler is a cross-platform JUCE-based VST3 + standalone app. It time
 - **Variable playback rate** (sample-rate control or pitch-ratio control)
 - **Ring-buffer time stretch** with silence-aware draining
 - **Instant buffer flush** and **post-buffer volume** controls
-- **10-band post-buffer graphic equalizer**
+- **Spectrogram-backed post-buffer EQ** with draggable frequency/gain points
 - **Live waveform display** for input, buffer, and output
 - **Pitch detection** for input/output with median smoothing
 - **Auto pause on new track**
@@ -85,7 +85,7 @@ This sets `ASIO_SDK_PATH` for CMake and enables ASIO in JUCE. macOS uses CoreAud
    - Pause on new track
    - Pause when buffer full
 
-The dashboard's right-side **Volume (dB)** slider adjusts post-buffer output volume. Use **Flush Buffer** to discard buffered audio immediately. The **Graphic EQ** panel is a 10-band post-buffer equalizer with 31 Hz through 16 kHz controls. Double-click a band or use **Flat** to return EQ gain to 0 dB.
+The dashboard's right-side **Volume (dB)** slider adjusts post-buffer output volume. Use **Flush Buffer** to discard buffered audio immediately. The **Spectral EQ** panel shows a live top-to-bottom spectrogram behind draggable EQ points. Drag a point left/right to set its frequency and up/down to set gain, double-click a point to flatten it, or use **Flat** to reset all EQ gains to 0 dB.
 
 ## Route macOS audio through the standalone app
 

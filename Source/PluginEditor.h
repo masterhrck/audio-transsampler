@@ -19,9 +19,9 @@ public:
 
 private:
     class WaveformDisplay;
+    class SpectralEqDisplay;
     void timerCallback() override;
     void updateControlMode();
-    static constexpr int kEqBandCount = 10;
 
     TranssamplerAudioProcessor& processor;
 
@@ -53,10 +53,6 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputGainAttachment;
     juce::Label eqTitleLabel;
     juce::TextButton resetEqButton { "Flat" };
-    std::array<juce::Label, kEqBandCount> eqBandLabels;
-    std::array<juce::Slider, kEqBandCount> eqBandSliders;
-    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,
-        kEqBandCount> eqBandAttachments;
     juce::ToggleButton mediaPauseToggle;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> mediaPauseAttachment;
     juce::ToggleButton bufferPauseToggle;
@@ -81,6 +77,7 @@ private:
     ButtonLookAndFeel buttonLookAndFeel;
 
     std::unique_ptr<WaveformDisplay> display;
+    std::unique_ptr<SpectralEqDisplay> spectralEqDisplay;
     std::unique_ptr<class InputRateMarker> rateMarker;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TranssamplerAudioProcessorEditor)
